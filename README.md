@@ -12,7 +12,7 @@
 ![Input](https://img.shields.io/badge/keyboard%20%C2%B7%20gamepad%20%C2%B7%20touch-8b949e?style=flat-square)
 ![Target](https://img.shields.io/badge/x86-%E2%86%92%20WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)
 
-**English** · [Español](README.es.md)
+**English** · [Español](README.es.md) · by [Caliko06](https://github.com/Caliko06)
 
 [Play](#play) · [What you get](#what-you-get) · [Why it works](#why-it-works) · [Guides](#guides) · [FAQ](#faq) · [Repo map](#repo-map)
 
