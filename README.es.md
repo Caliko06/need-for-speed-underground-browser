@@ -12,7 +12,7 @@
 ![Controles](https://img.shields.io/badge/teclado%20%C2%B7%20mando%20%C2%B7%20t%C3%A1ctil-8b949e?style=flat-square)
 ![Destino](https://img.shields.io/badge/x86-%E2%86%92%20WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)
 
-[English](README.md) · **Español**
+[English](README.md) · **Español** · por [Caliko06](https://github.com/Caliko06)
 
 [Jugar](#jugar) · [Qué trae](#qué-trae) · [Por qué funciona](#por-qué-funciona) · [Guías](#guías) · [Preguntas frecuentes](#preguntas-frecuentes) · [Mapa del repo](#mapa-del-repo)
 
