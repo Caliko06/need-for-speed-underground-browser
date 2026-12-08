@@ -1,22 +1,58 @@
 <div align="center">
 
-<a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="Need for Speed Underground corriendo en un navegador: un Skyline azul en Olympic City de noche" width="100%"></a>
+<a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="Need for Speed Underground recompilado a WebAssembly: un Skyline azul en Olympic City de noche, corriendo en Chrome" width="100%"></a>
 
-# Juega Need for Speed Underground online, en tu navegador
+# Need for Speed Underground: recompilación estática de x86 a WebAssembly
 
-**El juego de PC de 2003, gratis en una pestaña del navegador: sin descargar, sin instalar, sin emulador. Abre [nfsu.cc](https://nfsu.cc) y corre en computadora o celular.**
+**`Speed.exe` (2003, PC, x86 de 32 bits) traducido función por función a C antes de tiempo y compilado a WebAssembly. Sin emulador, sin intérprete, sin JIT. Windows y DirectX 9 reconstruidos sobre WebGPU, Web Audio y Web Workers. En vivo en [nfsu.cc](https://nfsu.cc).**
 
-<a href="https://nfsu.cc"><img src="https://img.shields.io/badge/%E2%96%B6%20Jugar%20ya-nfsu.cc-3fb950?style=for-the-badge" alt="Jugar ya en nfsu.cc"></a>
-
-![Corre en](https://img.shields.io/badge/corre%20en-PC%20%C2%B7%20Android%20%C2%B7%20iPhone%20%C2%B7%20iPad-8b949e?style=flat-square)
-![Controles](https://img.shields.io/badge/teclado%20%C2%B7%20mando%20%C2%B7%20t%C3%A1ctil-8b949e?style=flat-square)
-![Destino](https://img.shields.io/badge/x86-%E2%86%92%20WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)
+![Destino](https://img.shields.io/badge/x86--32-%E2%86%92%20C%20%E2%86%92%20WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)
+![Gráficos](https://img.shields.io/badge/Direct3D%209-%E2%86%92%20WebGPU%20%C2%B7%20WebGL%202-8b949e?style=flat-square)
+![Verificado](https://img.shields.io/badge/diff--tested-vs%20Unicorn-8b949e?style=flat-square)
+<a href="https://nfsu.cc"><img src="https://img.shields.io/badge/%E2%96%B6%20en%20vivo-nfsu.cc-3fb950?style=flat-square" alt="En vivo en nfsu.cc"></a>
 
 [English](README.md) · **Español** · por [Caliko06](https://github.com/Caliko06)
 
-[Jugar](#jugar) · [Qué trae](#qué-trae) · [Por qué funciona](#por-qué-funciona) · [Guías](#guías) · [Preguntas frecuentes](#preguntas-frecuentes) · [Mapa del repo](#mapa-del-repo)
+[Cómo funciona](#por-qué-funciona) · [Atlas RE](#atlas-de-ingeniería-inversa-bitácora-y-arquitectura) · [Jugar](#jugar) · [Guías](#guías) · [Preguntas frecuentes](#preguntas-frecuentes) · [Mapa del repo](#mapa-del-repo)
 
 </div>
+
+## De un vistazo
+
+| Entrada | Traductor | Verificación | Código escondido en datos | Salida | Capa host |
+|---|---|---|---|---|---|
+| `Speed.exe`: PE de 3.18 MB, x86-32, sin código fuente | pefile + Capstone: 13,764 funciones a 160 archivos C | 5,802 de 5,805 funciones alcanzables coinciden con Unicorn bit por bit | 79 módulos x86 dentro de 106 bancos de sonido `.abk`, traducidos antes de tiempo | 42 MB de wasm (Emscripten `-O2`); los celulares arrancan un split de 9.5 MB | D3D9 → WebGPU / WebGL 2, DirectSound → Web Audio, hilos → Workers + `SharedArrayBuffer` |
+
+
+## Por qué funciona
+
+Nada emula una PC mientras juegas. El código del propio juego corre en la página, así que maneja, suena y compite como en 2003.
+
+| | El código del juego | Lo que le daba Windows | Los archivos del juego |
+|---|---|---|---|
+| Cómo | `Speed.exe` se traduce una vez, por adelantado: sus 13,764 funciones pasan a C y luego a un solo programa WebAssembly | La página contesta cada llamada que el juego le hace a Windows: DirectX 9 dibuja con WebGPU (WebGL 2 de respaldo), DirectInput lee teclado, mando y táctil, DirectSound suena con Web Audio | Se sirven desde Cloudflare en piezas comprimidas, se bajan cuando el juego las abre y el navegador las guarda |
+| Resultado | La misma física, los mismos rivales y menús que el original | Un solo build para cada dispositivo | Un programa de 11 MB, y luego solo los datos que pide la siguiente pantalla |
+| Código | [`tools/recomp/`](tools/recomp) | [`host/`](host), [`web/`](web) | [`tools/build_public.py`](tools/build_public.py) |
+| Más | [Recompilación estática](https://nfsu.cc/blog/es/recompilacion-estatica-x86-a-webassembly.html) | [DirectX 9 sobre WebGPU](https://nfsu.cc/blog/es/directx-9-y-windows-sobre-webgpu.html) | [Alojar 2 GB](https://nfsu.cc/blog/es/alojar-un-juego-de-2-gb-en-cloudflare-r2-tiempo-de-carga.html) |
+
+```mermaid
+flowchart LR
+  EXE["Speed.exe<br/>x86, 2003"] --> LIFT["tools/recomp<br/>cada función a C"]
+  LIFT --> WASM["speed.wasm"]
+  HOST["host/<br/>Windows, DirectX, sonido"] --> WASM
+  WASM --> PAGE["nfsu.cc<br/>launcher, táctil, partidas"]
+```
+
+Los cambios al juego son parches pequeños en [`tools/recomp/patches_*.py`](tools/recomp), y cada uno nombra la dirección de `Speed.exe` que lo justifica. **Original 2003** deja el juego como salió; los efectos y opciones de manejo extra son del **Remaster**.
+
+## Atlas de Ingeniería Inversa, Bitácora y Arquitectura
+
+`RE-NFSU` forma parte de la ola actual de recompilación estática (junto a proyectos como N64Recomp, XenonRecomp y NFSU2Recomp), con toda la evidencia del binario abierta:
+
+- **[Arquitectura (`ARCHITECTURE.md`)](ARCHITECTURE.md)** — pipeline completo x86 → C → WASM (`Speed.exe` 3.18 MB, 13,764 funciones, poda de flags muertos, coalescing `CHK_SP`, texturas BC1/2/3 en WebGPU/WebGL 2, WASM móvil de 448 MB).
+- **[Atlas de Ingeniería Inversa (44 subsistemas)](https://nfsu.cc/re/es/index.html)** ([`docs/re/`](docs/re/README.md)) — direcciones verificadas de `Speed.exe` y estructuras de física, cámara, rivales, tráfico, pistas, render, sonido, garaje y assets (HTML + `.md` limpio).
+- **[Bitácora de Ingeniería / Devlog](https://nfsu.cc/devlog/es/index.html)** ([`CHANGELOG.md`](CHANGELOG.md) · [Atom RSS](https://nfsu.cc/feed.xml)) — reportes con commits y métricas reales sobre el recompilador, WebGPU y telemetría de crashes.
+- **Índice para IA / LLMs**: [`llms.txt`](https://nfsu.cc/llms.txt) · [`llms-full.txt`](https://nfsu.cc/llms-full.txt)
 
 ## Jugar
 
@@ -48,36 +84,6 @@
 <td align="center"><b>Celulares</b><br><sub>El mismo build, con controles táctiles</sub></td>
 </tr>
 </table>
-
-## Por qué funciona
-
-Nada emula una PC mientras juegas. El código del propio juego corre en la página, así que maneja, suena y compite como en 2003.
-
-| | El código del juego | Lo que le daba Windows | Los archivos del juego |
-|---|---|---|---|
-| Cómo | `Speed.exe` se traduce una vez, por adelantado: sus 13,764 funciones pasan a C y luego a un solo programa WebAssembly | La página contesta cada llamada que el juego le hace a Windows: DirectX 9 dibuja con WebGPU (WebGL 2 de respaldo), DirectInput lee teclado, mando y táctil, DirectSound suena con Web Audio | Se sirven desde Cloudflare en piezas comprimidas, se bajan cuando el juego las abre y el navegador las guarda |
-| Resultado | La misma física, los mismos rivales y menús que el original | Un solo build para cada dispositivo | Un programa de 11 MB, y luego solo los datos que pide la siguiente pantalla |
-| Código | [`tools/recomp/`](tools/recomp) | [`host/`](host), [`web/`](web) | [`tools/build_public.py`](tools/build_public.py) |
-| Más | [Recompilación estática](https://nfsu.cc/blog/es/recompilacion-estatica-x86-a-webassembly.html) | [DirectX 9 sobre WebGPU](https://nfsu.cc/blog/es/directx-9-y-windows-sobre-webgpu.html) | [Alojar 2 GB](https://nfsu.cc/blog/es/alojar-un-juego-de-2-gb-en-cloudflare-r2-tiempo-de-carga.html) |
-
-```mermaid
-flowchart LR
-  EXE["Speed.exe<br/>x86, 2003"] --> LIFT["tools/recomp<br/>cada función a C"]
-  LIFT --> WASM["speed.wasm"]
-  HOST["host/<br/>Windows, DirectX, sonido"] --> WASM
-  WASM --> PAGE["nfsu.cc<br/>launcher, táctil, partidas"]
-```
-
-Los cambios al juego son parches pequeños en [`tools/recomp/patches_*.py`](tools/recomp), y cada uno nombra la dirección de `Speed.exe` que lo justifica. **Original 2003** deja el juego como salió; los efectos y opciones de manejo extra son del **Remaster**.
-
-## Atlas de Ingeniería Inversa, Bitácora y Arquitectura
-
-`RE-NFSU` forma parte de la ola actual de recompilación estática (junto a proyectos como N64Recomp, XenonRecomp y NFSU2Recomp), con toda la evidencia del binario abierta:
-
-- **[Arquitectura (`ARCHITECTURE.md`)](ARCHITECTURE.md)** — pipeline completo x86 → C → WASM (`Speed.exe` 3.18 MB, 13,764 funciones, poda de flags muertos, coalescing `CHK_SP`, texturas BC1/2/3 en WebGPU/WebGL 2, WASM móvil de 448 MB).
-- **[Atlas de Ingeniería Inversa (44 subsistemas)](https://nfsu.cc/re/es/index.html)** ([`docs/re/`](docs/re/README.md)) — direcciones verificadas de `Speed.exe` y estructuras de física, cámara, rivales, tráfico, pistas, render, sonido, garaje y assets (HTML + `.md` limpio).
-- **[Bitácora de Ingeniería / Devlog](https://nfsu.cc/devlog/es/index.html)** ([`CHANGELOG.md`](CHANGELOG.md) · [Atom RSS](https://nfsu.cc/feed.xml)) — reportes con commits y métricas reales sobre el recompilador, WebGPU y telemetría de crashes.
-- **Índice para IA / LLMs**: [`llms.txt`](https://nfsu.cc/llms.txt) · [`llms-full.txt`](https://nfsu.cc/llms-full.txt)
 
 ## Guías
 

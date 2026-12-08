@@ -1,22 +1,58 @@
 <div align="center">
 
-<a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="Need for Speed Underground running in a browser: a blue Skyline in Olympic City at night" width="100%"></a>
+<a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="Need for Speed Underground recompiled to WebAssembly: a blue Skyline in Olympic City at night, running in Chrome" width="100%"></a>
 
-# Play Need for Speed Underground online, in your browser
+# Need for Speed Underground: static recompilation from x86 to WebAssembly
 
-**The 2003 PC game, free in a browser tab: no download, no install, no emulator. Open [nfsu.cc](https://nfsu.cc) and race on a computer or a phone.**
+**`Speed.exe` (2003, PC, 32-bit x86) lifted function by function to C ahead of time and compiled to WebAssembly. No emulator, no interpreter, no JIT. Windows and DirectX 9 rebuilt on WebGPU, Web Audio and Web Workers. Live at [nfsu.cc](https://nfsu.cc).**
 
-<a href="https://nfsu.cc"><img src="https://img.shields.io/badge/%E2%96%B6%20Play%20now-nfsu.cc-3fb950?style=for-the-badge" alt="Play now at nfsu.cc"></a>
-
-![Runs on](https://img.shields.io/badge/runs%20on-PC%20%C2%B7%20Android%20%C2%B7%20iPhone%20%C2%B7%20iPad-8b949e?style=flat-square)
-![Input](https://img.shields.io/badge/keyboard%20%C2%B7%20gamepad%20%C2%B7%20touch-8b949e?style=flat-square)
-![Target](https://img.shields.io/badge/x86-%E2%86%92%20WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)
+![Target](https://img.shields.io/badge/x86--32-%E2%86%92%20C%20%E2%86%92%20WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)
+![Graphics](https://img.shields.io/badge/Direct3D%209-%E2%86%92%20WebGPU%20%C2%B7%20WebGL%202-8b949e?style=flat-square)
+![Verified](https://img.shields.io/badge/diff--tested-vs%20Unicorn-8b949e?style=flat-square)
+<a href="https://nfsu.cc"><img src="https://img.shields.io/badge/%E2%96%B6%20live-nfsu.cc-3fb950?style=flat-square" alt="Live at nfsu.cc"></a>
 
 **English** · [Español](README.es.md) · by [Caliko06](https://github.com/Caliko06)
 
-[Play](#play) · [What you get](#what-you-get) · [Why it works](#why-it-works) · [Guides](#guides) · [FAQ](#faq) · [Repo map](#repo-map)
+[How it works](#why-it-works) · [RE Atlas](#reverse-engineering-atlas-devlog--architecture) · [Play](#play) · [Guides](#guides) · [FAQ](#faq) · [Repo map](#repo-map)
 
 </div>
+
+## At a glance
+
+| Input | Lifter | Verification | Code hidden in data | Output | Host layer |
+|---|---|---|---|---|---|
+| `Speed.exe`: 3.18 MB PE, x86-32, no source | pefile + Capstone: 13,764 functions to 160 C files | 5,802 of 5,805 reachable functions match Unicorn bit for bit | 79 x86 modules inside 106 `.abk` sound banks, lifted ahead of time | 42 MB of wasm (Emscripten `-O2`); phones boot a 9.5 MB split | D3D9 → WebGPU / WebGL 2, DirectSound → Web Audio, threads → Workers + `SharedArrayBuffer` |
+
+
+## Why it works
+
+Nothing emulates a PC while you play. The game's own code runs in the page, so it drives, sounds and races the way it did in 2003.
+
+| | The game's code | What Windows gave it | The game's files |
+|---|---|---|---|
+| How | `Speed.exe` is translated once, ahead of time: all 13,764 of its functions become C, then one WebAssembly program | The page answers every call the game makes to Windows: DirectX 9 draws through WebGPU (WebGL 2 as a fallback), DirectInput reads keyboard, pad and touch, DirectSound plays through Web Audio | Served from Cloudflare in compressed pieces, fetched when the game opens them and kept by the browser |
+| Result | Same physics, rivals and menus as the original | One build for every device | An 11 MB program, then only the data the next screen needs |
+| Code | [`tools/recomp/`](tools/recomp) | [`host/`](host), [`web/`](web) | [`tools/build_public.py`](tools/build_public.py) |
+| Read more | [Static recompilation](https://nfsu.cc/blog/en/static-recompilation-x86-to-webassembly.html) | [DirectX 9 on WebGPU](https://nfsu.cc/blog/en/directx-9-and-windows-on-webgpu.html) | [Hosting 2 GB](https://nfsu.cc/blog/en/hosting-a-2-gb-game-on-cloudflare-r2-load-time.html) |
+
+```mermaid
+flowchart LR
+  EXE["Speed.exe<br/>x86, 2003"] --> LIFT["tools/recomp<br/>every function to C"]
+  LIFT --> WASM["speed.wasm"]
+  HOST["host/<br/>Windows, DirectX, sound"] --> WASM
+  WASM --> PAGE["nfsu.cc<br/>launcher, touch, saves"]
+```
+
+Changes to the game are small patches in [`tools/recomp/patches_*.py`](tools/recomp), each naming the address in `Speed.exe` that justifies it. **Original 2003** keeps the game as it shipped; the extra effects and handling options belong to **Remaster**.
+
+## Reverse Engineering Atlas, Devlog & Architecture
+
+`RE-NFSU` is part of the static recompilation wave (alongside projects like N64Recomp, XenonRecomp, and NFSU2Recomp), with all binary evidence published openly:
+
+- **[Architecture Blueprint (`ARCHITECTURE.md`)](ARCHITECTURE.md)** — end-to-end x86-to-C-to-WASM pipeline (`Speed.exe` 3.18 MB, 13,764 lifted functions, dead-flag pruning, `CHK_SP` coalescing, `RN_S3TC` BC1/2/3 WebGPU/WebGL 2, 448 MB mobile WASM).
+- **[Reverse Engineering Atlas (44 Subsystems)](https://nfsu.cc/re/index.html)** ([`docs/re/`](docs/re/README.md)) — verified `Speed.exe` addresses and structs for physics, camera, rivals, traffic, tracks, rendering, audio, garage, and assets (HTML + raw `.md` mirrors).
+- **[Engineering Devlog & Updates](https://nfsu.cc/devlog/index.html)** ([`CHANGELOG.md`](CHANGELOG.md) · [Atom RSS](https://nfsu.cc/feed.xml)) — commit-backed write-ups on compiler passes, WebGPU draw batching, and production crash telemetry.
+- **AI / LLM Index**: [`llms.txt`](https://nfsu.cc/llms.txt) · [`llms-full.txt`](https://nfsu.cc/llms-full.txt)
 
 ## Play
 
@@ -48,36 +84,6 @@
 <td align="center"><b>Phones</b><br><sub>The same build, with touch controls</sub></td>
 </tr>
 </table>
-
-## Why it works
-
-Nothing emulates a PC while you play. The game's own code runs in the page, so it drives, sounds and races the way it did in 2003.
-
-| | The game's code | What Windows gave it | The game's files |
-|---|---|---|---|
-| How | `Speed.exe` is translated once, ahead of time: all 13,764 of its functions become C, then one WebAssembly program | The page answers every call the game makes to Windows: DirectX 9 draws through WebGPU (WebGL 2 as a fallback), DirectInput reads keyboard, pad and touch, DirectSound plays through Web Audio | Served from Cloudflare in compressed pieces, fetched when the game opens them and kept by the browser |
-| Result | Same physics, rivals and menus as the original | One build for every device | An 11 MB program, then only the data the next screen needs |
-| Code | [`tools/recomp/`](tools/recomp) | [`host/`](host), [`web/`](web) | [`tools/build_public.py`](tools/build_public.py) |
-| Read more | [Static recompilation](https://nfsu.cc/blog/en/static-recompilation-x86-to-webassembly.html) | [DirectX 9 on WebGPU](https://nfsu.cc/blog/en/directx-9-and-windows-on-webgpu.html) | [Hosting 2 GB](https://nfsu.cc/blog/en/hosting-a-2-gb-game-on-cloudflare-r2-load-time.html) |
-
-```mermaid
-flowchart LR
-  EXE["Speed.exe<br/>x86, 2003"] --> LIFT["tools/recomp<br/>every function to C"]
-  LIFT --> WASM["speed.wasm"]
-  HOST["host/<br/>Windows, DirectX, sound"] --> WASM
-  WASM --> PAGE["nfsu.cc<br/>launcher, touch, saves"]
-```
-
-Changes to the game are small patches in [`tools/recomp/patches_*.py`](tools/recomp), each naming the address in `Speed.exe` that justifies it. **Original 2003** keeps the game as it shipped; the extra effects and handling options belong to **Remaster**.
-
-## Reverse Engineering Atlas, Devlog & Architecture
-
-`RE-NFSU` is part of the static recompilation wave (alongside projects like N64Recomp, XenonRecomp, and NFSU2Recomp), with all binary evidence published openly:
-
-- **[Architecture Blueprint (`ARCHITECTURE.md`)](ARCHITECTURE.md)** — end-to-end x86-to-C-to-WASM pipeline (`Speed.exe` 3.18 MB, 13,764 lifted functions, dead-flag pruning, `CHK_SP` coalescing, `RN_S3TC` BC1/2/3 WebGPU/WebGL 2, 448 MB mobile WASM).
-- **[Reverse Engineering Atlas (44 Subsystems)](https://nfsu.cc/re/index.html)** ([`docs/re/`](docs/re/README.md)) — verified `Speed.exe` addresses and structs for physics, camera, rivals, traffic, tracks, rendering, audio, garage, and assets (HTML + raw `.md` mirrors).
-- **[Engineering Devlog & Updates](https://nfsu.cc/devlog/index.html)** ([`CHANGELOG.md`](CHANGELOG.md) · [Atom RSS](https://nfsu.cc/feed.xml)) — commit-backed write-ups on compiler passes, WebGPU draw batching, and production crash telemetry.
-- **AI / LLM Index**: [`llms.txt`](https://nfsu.cc/llms.txt) · [`llms-full.txt`](https://nfsu.cc/llms-full.txt)
 
 ## Guides
 
