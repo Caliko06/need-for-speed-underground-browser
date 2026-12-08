@@ -1,128 +1,67 @@
-<div align="center">
+<a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="Un Skyline azul en Olympic City de noche, corriendo en Chrome" width="100%"></a>
 
-<a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="Need for Speed Underground recompilado a WebAssembly: un Skyline azul en Olympic City de noche, corriendo en Chrome" width="100%"></a>
+# Need for Speed Underground, recompilado a WebAssembly
 
-# Need for Speed Underground en el navegador: x86 recompilado estáticamente a WebAssembly
+Need for Speed Underground (PC, 2003) corriendo en una pestaña del navegador. No hay emulador: cada función de `Speed.exe` se tradujo a C por adelantado y se compiló a WebAssembly, y lo que el juego usa de Windows y DirectX 9 se reescribió sobre WebGPU, Web Audio y Web Workers.
 
-**Se juega en [nfsu.cc](https://nfsu.cc), en computadora y celular.** `Speed.exe` (2003, PC, x86 de 32 bits) se traduce función por función a C antes de tiempo y se compila a WebAssembly: sin emulador, sin intérprete, sin JIT, sin instalar. Windows y DirectX 9 están reconstruidos sobre WebGPU, Web Audio y Web Workers.
+Se juega en **[nfsu.cc](https://nfsu.cc)**. Funciona en computadora y celular, con teclado, control o táctil.
 
-<img src="docs/media/badges/target.svg" alt="x86-32 a C a WebAssembly">
-<img src="docs/media/badges/graphics.svg" alt="Direct3D 9 a WebGPU y WebGL 2">
-<img src="docs/media/badges/verified.svg" alt="Probado contra Unicorn">
-<a href="https://nfsu.cc"><img src="docs/media/badges/play.svg" alt="Se juega en nfsu.cc"></a>
+[English](README.md)
 
-[English](README.md) · **Español** · por [Caliko06](https://github.com/Caliko06)
+## Cómo funciona
 
-[Cómo funciona](#por-qué-funciona) · [Atlas RE](#atlas-de-ingeniería-inversa-bitácora-y-arquitectura) · [Jugar](#jugar) · [Guías](#guías) · [Preguntas frecuentes](#preguntas-frecuentes) · [Mapa del repo](#mapa-del-repo)
+[`tools/recomp/lift.py`](tools/recomp/lift.py) lee el exe con pefile y Capstone y escribe una función de C por cada función x86, 13,764 en total. Los registros y flags son variables locales de C que solo se guardan en llamadas y salidas, así que clang se puede ahorrar casi todo el trabajo de flags. Las llamadas indirectas pasan por una tabla de dirección a función. Si el traductor encuentra una instrucción que no conoce, deja un trap que imprime la dirección en vez de adivinar.
 
-</div>
+Para revisar el resultado, [`difftest.py`](tools/recomp/difftest.py) corre cada función traducida junto a Unicorn con entradas al azar y compara registros, la pila x87 y la memoria. Coinciden 5,802 de las 5,805 funciones alcanzables.
 
-## De un vistazo
+Un detalle curioso: el motor de sonido carga código x86 desde sus bancos `.abk` mientras corre, así que el traductor nunca lo ve en el exe. Una segunda pasada saca 79 módulos de código de los 106 bancos y también los traduce.
 
-| Entrada | Traductor | Verificación | Código escondido en datos | Salida | Capa host |
-|---|---|---|---|---|---|
-| `Speed.exe`: PE de 3.18 MB, x86-32, sin código fuente | pefile + Capstone: 13,764 funciones a 160 archivos C | 5,802 de 5,805 funciones alcanzables coinciden con Unicorn bit por bit | 79 módulos x86 dentro de 106 bancos de sonido `.abk`, traducidos antes de tiempo | 42 MB de wasm (Emscripten `-O2`); los celulares arrancan un split de 9.5 MB | D3D9 → WebGPU / WebGL 2, DirectSound → Web Audio, hilos → Workers + `SharedArrayBuffer` |
+Los arreglos al juego son parches chicos en `tools/recomp/patches_*.py`, cada uno ligado a la dirección de `Speed.exe` que toca.
 
+Del lado del navegador, [`host/`](host) reemplaza a Windows en C. D3D9 dibuja con WebGPU (WebGL 2 si no hay WebGPU), DirectInput lee teclado, control y táctil, DirectSound suena con Web Audio, y los hilos del juego son Web Workers que comparten un `SharedArrayBuffer`. El build completo pesa 42 MB de wasm. En celular se carga partido: primero los 9.5 MB que corren antes del menú y el resto después. Los archivos del juego están en Cloudflare R2 en pedazos comprimidos y solo se bajan cuando el juego los abre.
 
-## Por qué funciona
+Más detalle en [ARCHITECTURE.md](ARCHITECTURE.md) y en estos artículos: [recompilación estática](https://nfsu.cc/blog/es/recompilacion-estatica-x86-a-webassembly.html), [DirectX 9 sobre WebGPU](https://nfsu.cc/blog/es/directx-9-y-windows-sobre-webgpu.html), [alojar 2 GB en R2](https://nfsu.cc/blog/es/alojar-un-juego-de-2-gb-en-cloudflare-r2-tiempo-de-carga.html). Las notas de RE por sistema (física, cámara, rivales, pistas, sonido...) están en [`docs/re/`](docs/re/README.md) y en [nfsu.cc/re](https://nfsu.cc/re/es/index.html).
 
-Nada emula una PC mientras juegas. El código del propio juego corre en la página, así que maneja, suena y compite como en 2003.
+## Capturas
 
-| | El código del juego | Lo que le daba Windows | Los archivos del juego |
-|---|---|---|---|
-| Cómo | `Speed.exe` se traduce una vez, por adelantado: sus 13,764 funciones pasan a C y luego a un solo programa WebAssembly | La página contesta cada llamada que el juego le hace a Windows: DirectX 9 dibuja con WebGPU (WebGL 2 de respaldo), DirectInput lee teclado, mando y táctil, DirectSound suena con Web Audio | Se sirven desde Cloudflare en piezas comprimidas, se bajan cuando el juego las abre y el navegador las guarda |
-| Resultado | La misma física, los mismos rivales y menús que el original | Un solo build para cada dispositivo | Un programa de 11 MB, y luego solo los datos que pide la siguiente pantalla |
-| Código | [`tools/recomp/`](tools/recomp) | [`host/`](host), [`web/`](web) | [`tools/build_public.py`](tools/build_public.py) |
-| Más | [Recompilación estática](https://nfsu.cc/blog/es/recompilacion-estatica-x86-a-webassembly.html) | [DirectX 9 sobre WebGPU](https://nfsu.cc/blog/es/directx-9-y-windows-sobre-webgpu.html) | [Alojar 2 GB](https://nfsu.cc/blog/es/alojar-un-juego-de-2-gb-en-cloudflare-r2-tiempo-de-carga.html) |
+| | |
+|---|---|
+| ![Olympic City de noche](docs/media/olympic-city.webp) | ![El launcher](docs/media/launcher.png) |
+| Olympic City, como salió en 2003 | El launcher |
+| ![Selección de coche](docs/media/garage.png) | ![En celular, con controles táctiles](docs/media/phone.webp) |
+| Los menús originales | En celular |
 
-```mermaid
-flowchart LR
-  EXE["Speed.exe<br/>x86, 2003"] --> LIFT["tools/recomp<br/>cada función a C"]
-  LIFT --> WASM["speed.wasm"]
-  HOST["host/<br/>Windows, DirectX, sonido"] --> WASM
-  WASM --> PAGE["nfsu.cc<br/>launcher, táctil, partidas"]
-```
+## Notas
 
-Los cambios al juego son parches pequeños en [`tools/recomp/patches_*.py`](tools/recomp), y cada uno nombra la dirección de `Speed.exe` que lo justifica. **Original 2003** deja el juego como salió; los efectos y opciones de manejo extra son del **Remaster**.
+- Dos versiones: **Original 2003** es el juego como salió, **Remaster** agrega bloom, bordes suavizados y pintura más nítida. <kbd>F4</kbd> cambia entre las dos.
+- Trae el soundtrack completo.
+- Las partidas se guardan en tu navegador (IndexedDB). El launcher las respalda y las restaura.
 
-## Atlas de Ingeniería Inversa, Bitácora y Arquitectura
+## Problemas conocidos
 
-`RE-NFSU` forma parte de la ola actual de recompilación estática (junto a proyectos como N64Recomp, XenonRecomp y NFSU2Recomp), con toda la evidencia del binario abierta:
+- En Android de gama baja tarda de 10 a 12 segundos en llegar al menú.
+- Algunos iPhone se quedan en la pantalla de carga. Lo estoy revisando.
 
-- **[Arquitectura (`ARCHITECTURE.md`)](ARCHITECTURE.md)** — pipeline completo x86 → C → WASM (`Speed.exe` 3.18 MB, 13,764 funciones, poda de flags muertos, coalescing `CHK_SP`, texturas BC1/2/3 en WebGPU/WebGL 2, WASM móvil de 448 MB).
-- **[Atlas de Ingeniería Inversa (44 subsistemas)](https://nfsu.cc/re/es/index.html)** ([`docs/re/`](docs/re/README.md)) — direcciones verificadas de `Speed.exe` y estructuras de física, cámara, rivales, tráfico, pistas, render, sonido, garaje y assets (HTML + `.md` limpio).
-- **[Bitácora de Ingeniería / Devlog](https://nfsu.cc/devlog/es/index.html)** ([`CHANGELOG.md`](CHANGELOG.md) · [Atom RSS](https://nfsu.cc/feed.xml)) — reportes con commits y métricas reales sobre el recompilador, WebGPU y telemetría de crashes.
-- **Índice para IA / LLMs**: [`llms.txt`](https://nfsu.cc/llms.txt) · [`llms-full.txt`](https://nfsu.cc/llms-full.txt)
+Si falla en tu dispositivo, abre un issue con el celular o navegador que usaste.
 
-## Jugar
+## Compilar
 
-1. Abre **[nfsu.cc](https://nfsu.cc)** en Chrome, Edge, Firefox o Safari ([qué versiones](https://nfsu.cc/blog/es/navegadores-celulares-ajustes-rendimiento.html)).
-2. Pulsa **Jugar** para el menú principal del juego, o **Carrera** para ir directo a Go Underground.
-3. Maneja con teclado, mando o los controles táctiles. Tu perfil y tus partidas se quedan en tu navegador.
-
-## Qué trae
-
-| Juego | Versiones | Dispositivos | Controles | Música |
-|---|---|---|---|---|
-| El juego de 2003 completo: carrera rápida, la carrera Go Underground, garage y tuning, Olympic City de noche | **Original 2003**, como salió, o **Remaster**, con bloom, bordes suavizados y pintura más nítida. <kbd>F4</kbd> cambia | Computadoras, Android, iPhone y iPad (WebGPU + respaldo automático WebGL 2; build ligero de 448 MB en celulares) | Teclado, mando, táctil. Se reasignan en el launcher | El soundtrack completo, todas las canciones |
-
-<table>
-<tr>
-<td width="50%"><img src="docs/media/olympic-city.webp" alt="El coche azul en Olympic City de noche: torres, un espectacular rojo, una escultura de acero"></td>
-<td width="50%"><img src="docs/media/launcher.png" alt="El launcher: un coche naranja de noche y un menú con el estilo del juego"></td>
-</tr>
-<tr>
-<td align="center"><b>Olympic City</b><br><sub>La ciudad como salió en 2003, en Chrome</sub></td>
-<td align="center"><b>Launcher</b><br><sub>Calidad, versión, volumen y controles, con el estilo de los menús del juego</sub></td>
-</tr>
-<tr>
-<td><img src="docs/media/garage.png" alt="La selección de coche con un Golf GTI amarillo"></td>
-<td><img src="docs/media/phone.webp" alt="El juego en un celular, con controles táctiles dibujados como círculos delgados"></td>
-</tr>
-<tr>
-<td align="center"><b>Selección de coche</b><br><sub>Los menús originales</sub></td>
-<td align="center"><b>Celulares</b><br><sub>El mismo build, con controles táctiles</sub></td>
-</tr>
-</table>
-
-## Guías
-
-| Jugar | [Jugar online](https://nfsu.cc/blog/es/jugar-need-for-speed-underground-online.html) | [Controles](https://nfsu.cc/blog/es/controles-need-for-speed-underground-teclado-mando-celular.html) | [Navegadores, celulares, ajustes](https://nfsu.cc/blog/es/navegadores-celulares-ajustes-rendimiento.html) |
-|---|---|---|---|
-| **Datos del juego** | [Lista de 20 Autos](https://nfsu.cc/blog/es/lista-autos-need-for-speed-underground.html) | [Soundtrack (26 canciones)](https://nfsu.cc/blog/es/soundtrack-need-for-speed-underground.html) | [33 Trucos PC](https://nfsu.cc/blog/es/trucos-need-for-speed-underground-pc.html) · [Guía Carrera](https://nfsu.cc/blog/es/guia-modo-carrera-need-for-speed-underground.html) |
-| **Cómo corre** | [Cómo corre en el navegador](https://nfsu.cc/blog/es/como-corre-need-for-speed-underground-en-el-navegador-webassembly.html) | [Recompilación estática](https://nfsu.cc/blog/es/recompilacion-estatica-x86-a-webassembly.html) | [DirectX 9 y Windows sobre WebGPU](https://nfsu.cc/blog/es/directx-9-y-windows-sobre-webgpu.html) |
-| **Dentro y prensa** | [Atlas RE (49 subsistemas)](https://nfsu.cc/re/es/index.html) | [Bitácora técnica](https://nfsu.cc/devlog/es/index.html) | [Kit de Prensa](https://nfsu.cc/press/es/index.html) · [Todas las guías](https://nfsu.cc/blog/es/index.html) |
-
-## Preguntas frecuentes
-
-- **¿Es un emulador o un remake?** Ninguno de los dos. `Speed.exe` (PC, 2003, x86) se recompila estáticamente por adelantado a WebAssembly, así que la física, los rivales, los menús y la carrera son el código original del juego.
-- **¿Requiere WebGPU?** No. Usa WebGPU cuando está disponible y cambia automáticamente a WebGL 2 (`web/webgpu_gl.js`) en navegadores y celulares más viejos.
-- **¿Trae el soundtrack original?** Sí, incluye todas las canciones del lanzamiento de PC de 2003.
-- **¿Dónde se guardan las partidas?** Localmente en tu navegador (`IndexedDB`), con respaldo y restauración en un archivo desde el launcher.
-
-## Mapa del repo
-
-| Carpeta | [`tools/recomp`](tools/recomp) | [`host`](host) | [`web`](web) | [`census`](census) | [`docs/re`](docs/re) |
-|---|---|---|---|---|---|
-| Tiene | El traductor y los parches | Windows, DirectX y sonido para el navegador | La página, el launcher, los controles táctiles | Cada función de `Speed.exe`, con nombre | Una nota por sistema del juego |
-
-<details>
-<summary><b>Compilar y correr</b></summary>
+Necesitas tu propia copia del juego. `pc/Speed.exe` y `game/` no están en el repo, y `build/`, `dist/`, `web/out/` se generan.
 
 ```sh
-.venv/bin/python tools/recomp/build.py web   # traducir y compilar
-tools/serve.py                               # servir en :5180
+.venv/bin/python tools/recomp/build.py web   # traduce y compila
+tools/serve.py                               # sirve en :5180
 node tools/webcheck.mjs --route              # prueba de arranque en Chrome headless
 ```
 
-El build necesita una copia comprada del juego en la máquina.
+## Estructura
 
-| Fuera de git | `pc/Speed.exe` | `game/` | `build/`, `dist/`, `web/out/` |
-|---|---|---|---|
-| Por qué | El programa original se queda fuera | Los datos del juego se quedan fuera | Los hace de nuevo el build |
-
-</details>
+- [`tools/recomp`](tools/recomp): el traductor, el diff tester y los parches
+- [`host`](host): Windows, DirectX y sonido para el navegador
+- [`web`](web): la página, el launcher y los controles táctiles
+- [`census`](census): todas las funciones de `Speed.exe`, con nombre
+- [`docs/re`](docs/re): una nota por sistema del juego
 
 ---
 
-<sub>Proyecto de fans para investigación personal, hecho a partir de una copia comprada del juego. `Speed.exe` y los archivos de instalación del juego no están en este repositorio. Sin relación con Electronic Arts ni respaldo de su parte. Need for Speed es una marca de Electronic Arts Inc.</sub>
+<sub>Proyecto de fans, hecho a partir de una copia comprada del juego. `Speed.exe` y los archivos del juego no están en este repositorio. Sin relación con Electronic Arts ni respaldo de su parte. Need for Speed es una marca de Electronic Arts Inc.</sub>

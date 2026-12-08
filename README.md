@@ -1,128 +1,67 @@
-<div align="center">
+<a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="A blue Skyline in Olympic City at night, running in Chrome" width="100%"></a>
 
-<a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="Need for Speed Underground recompiled to WebAssembly: a blue Skyline in Olympic City at night, running in Chrome" width="100%"></a>
+# Need for Speed Underground, recompiled to WebAssembly
 
-# Need for Speed Underground in the browser: x86 statically recompiled to WebAssembly
+Need for Speed Underground (PC, 2003) running in a browser tab. There's no emulator involved: every function in `Speed.exe` was translated to C ahead of time and compiled to WebAssembly, and the bits of Windows and DirectX 9 the game talks to were rewritten on top of WebGPU, Web Audio and Web Workers.
 
-**Playable at [nfsu.cc](https://nfsu.cc) on desktop and phone.** `Speed.exe` (2003, PC, 32-bit x86) is lifted function by function to C ahead of time and compiled to WebAssembly: no emulator, no interpreter, no JIT, no install. Windows and DirectX 9 are rebuilt on WebGPU, Web Audio and Web Workers.
+Play it at **[nfsu.cc](https://nfsu.cc)**. Works on desktop and phones, with keyboard, gamepad or touch.
 
-<img src="docs/media/badges/target.svg" alt="x86-32 to C to WebAssembly">
-<img src="docs/media/badges/graphics.svg" alt="Direct3D 9 to WebGPU and WebGL 2">
-<img src="docs/media/badges/verified.svg" alt="Diff-tested against Unicorn">
-<a href="https://nfsu.cc"><img src="docs/media/badges/play.svg" alt="Playable at nfsu.cc"></a>
+[Español](README.es.md)
 
-**English** · [Español](README.es.md) · by [Caliko06](https://github.com/Caliko06)
+## How it works
 
-[How it works](#why-it-works) · [RE Atlas](#reverse-engineering-atlas-devlog--architecture) · [Play](#play) · [Guides](#guides) · [FAQ](#faq) · [Repo map](#repo-map)
+[`tools/recomp/lift.py`](tools/recomp/lift.py) reads the exe with pefile and Capstone and writes one C function per x86 function, 13,764 of them. Registers and flags are plain C locals that only get written back at calls and exits, so clang can throw most of the flag work away. Indirect calls go through an address-to-function table. If the lifter hits an instruction it doesn't handle, it emits a trap that prints the address instead of guessing.
 
-</div>
+To check the output, [`difftest.py`](tools/recomp/difftest.py) runs each lifted function next to Unicorn on random inputs and compares registers, the x87 stack and memory. 5,802 of the 5,805 reachable functions match.
 
-## At a glance
+One fun problem: the sound engine loads x86 code out of its `.abk` sound banks at runtime, so the lifter never sees that code in the exe. A second pass digs 79 code modules out of the 106 banks and lifts those too.
 
-| Input | Lifter | Verification | Code hidden in data | Output | Host layer |
-|---|---|---|---|---|---|
-| `Speed.exe`: 3.18 MB PE, x86-32, no source | pefile + Capstone: 13,764 functions to 160 C files | 5,802 of 5,805 reachable functions match Unicorn bit for bit | 79 x86 modules inside 106 `.abk` sound banks, lifted ahead of time | 42 MB of wasm (Emscripten `-O2`); phones boot a 9.5 MB split | D3D9 → WebGPU / WebGL 2, DirectSound → Web Audio, threads → Workers + `SharedArrayBuffer` |
+Fixes to the game are small patches in `tools/recomp/patches_*.py`, each one tied to the address in `Speed.exe` it touches.
 
+On the browser side, [`host/`](host) is the Windows replacement in C. D3D9 draws through WebGPU (WebGL 2 if WebGPU isn't there), DirectInput reads keyboard, gamepad and touch, DirectSound plays through Web Audio, and the game's threads are Web Workers sharing a `SharedArrayBuffer`. The full build is 42 MB of wasm. Phones get a split build: the 9.5 MB that runs before the main menu loads first, the rest streams in after. Game files sit on Cloudflare R2 in compressed chunks and are only fetched when the game opens them.
 
-## Why it works
+More detail in [ARCHITECTURE.md](ARCHITECTURE.md) and in these write-ups: [static recompilation](https://nfsu.cc/blog/en/static-recompilation-x86-to-webassembly.html), [DirectX 9 on WebGPU](https://nfsu.cc/blog/en/directx-9-and-windows-on-webgpu.html), [hosting 2 GB on R2](https://nfsu.cc/blog/en/hosting-a-2-gb-game-on-cloudflare-r2-load-time.html). Per-subsystem RE notes (physics, camera, AI, tracks, audio...) are in [`docs/re/`](docs/re/README.md) and at [nfsu.cc/re](https://nfsu.cc/re/index.html).
 
-Nothing emulates a PC while you play. The game's own code runs in the page, so it drives, sounds and races the way it did in 2003.
+## Screenshots
 
-| | The game's code | What Windows gave it | The game's files |
-|---|---|---|---|
-| How | `Speed.exe` is translated once, ahead of time: all 13,764 of its functions become C, then one WebAssembly program | The page answers every call the game makes to Windows: DirectX 9 draws through WebGPU (WebGL 2 as a fallback), DirectInput reads keyboard, pad and touch, DirectSound plays through Web Audio | Served from Cloudflare in compressed pieces, fetched when the game opens them and kept by the browser |
-| Result | Same physics, rivals and menus as the original | One build for every device | An 11 MB program, then only the data the next screen needs |
-| Code | [`tools/recomp/`](tools/recomp) | [`host/`](host), [`web/`](web) | [`tools/build_public.py`](tools/build_public.py) |
-| Read more | [Static recompilation](https://nfsu.cc/blog/en/static-recompilation-x86-to-webassembly.html) | [DirectX 9 on WebGPU](https://nfsu.cc/blog/en/directx-9-and-windows-on-webgpu.html) | [Hosting 2 GB](https://nfsu.cc/blog/en/hosting-a-2-gb-game-on-cloudflare-r2-load-time.html) |
+| | |
+|---|---|
+| ![Olympic City at night](docs/media/olympic-city.webp) | ![The launcher](docs/media/launcher.png) |
+| Olympic City, as shipped in 2003 | The launcher |
+| ![Car select](docs/media/garage.png) | ![On a phone, with touch controls](docs/media/phone.webp) |
+| The original menus | On a phone |
 
-```mermaid
-flowchart LR
-  EXE["Speed.exe<br/>x86, 2003"] --> LIFT["tools/recomp<br/>every function to C"]
-  LIFT --> WASM["speed.wasm"]
-  HOST["host/<br/>Windows, DirectX, sound"] --> WASM
-  WASM --> PAGE["nfsu.cc<br/>launcher, touch, saves"]
-```
+## Notes
 
-Changes to the game are small patches in [`tools/recomp/patches_*.py`](tools/recomp), each naming the address in `Speed.exe` that justifies it. **Original 2003** keeps the game as it shipped; the extra effects and handling options belong to **Remaster**.
+- Two versions: **Original 2003** is the game as it shipped, **Remaster** adds bloom, edge smoothing and sharper paint. <kbd>F4</kbd> switches between them.
+- The full soundtrack is in.
+- Saves stay in your browser (IndexedDB). The launcher can back them up and restore them.
 
-## Reverse Engineering Atlas, Devlog & Architecture
+## Known issues
 
-`RE-NFSU` is part of the static recompilation wave (alongside projects like N64Recomp, XenonRecomp, and NFSU2Recomp), with all binary evidence published openly:
+- Low-end Android phones take 10 to 12 seconds to reach the main menu.
+- Some iPhones never get past the loading screen. Still looking into it.
 
-- **[Architecture Blueprint (`ARCHITECTURE.md`)](ARCHITECTURE.md)** — end-to-end x86-to-C-to-WASM pipeline (`Speed.exe` 3.18 MB, 13,764 lifted functions, dead-flag pruning, `CHK_SP` coalescing, `RN_S3TC` BC1/2/3 WebGPU/WebGL 2, 448 MB mobile WASM).
-- **[Reverse Engineering Atlas (44 Subsystems)](https://nfsu.cc/re/index.html)** ([`docs/re/`](docs/re/README.md)) — verified `Speed.exe` addresses and structs for physics, camera, rivals, traffic, tracks, rendering, audio, garage, and assets (HTML + raw `.md` mirrors).
-- **[Engineering Devlog & Updates](https://nfsu.cc/devlog/index.html)** ([`CHANGELOG.md`](CHANGELOG.md) · [Atom RSS](https://nfsu.cc/feed.xml)) — commit-backed write-ups on compiler passes, WebGPU draw batching, and production crash telemetry.
-- **AI / LLM Index**: [`llms.txt`](https://nfsu.cc/llms.txt) · [`llms-full.txt`](https://nfsu.cc/llms-full.txt)
+If it breaks on your device, open an issue with the phone or browser you used.
 
-## Play
+## Building
 
-1. Open **[nfsu.cc](https://nfsu.cc)** in Chrome, Edge, Firefox or Safari ([which versions](https://nfsu.cc/blog/en/browsers-phones-performance-settings.html)).
-2. Press **Play** for the game's main menu, or **Career** to go straight to Go Underground.
-3. Drive with the keyboard, a gamepad or the touch controls. Your profile and saves stay in your browser.
-
-## What you get
-
-| Game | Versions | Devices | Controls | Music |
-|---|---|---|---|---|
-| The whole 2003 game: Quick Race, Go Underground career, garage and tuning, Olympic City at night | **Original 2003**, as it shipped, or **Remaster**, with bloom, edge smoothing and sharper paint. <kbd>F4</kbd> switches | Computers, Android, iPhone and iPad (WebGPU + automatic WebGL 2 fallback; 448 MB lite build on phones) | Keyboard, gamepad, touch. Rebind in the launcher | The full soundtrack, every song |
-
-<table>
-<tr>
-<td width="50%"><img src="docs/media/olympic-city.webp" alt="The blue car in Olympic City at night: towers, a red billboard, a steel sculpture"></td>
-<td width="50%"><img src="docs/media/launcher.png" alt="The launcher: an orange car at night and a menu in the game's own style"></td>
-</tr>
-<tr>
-<td align="center"><b>Olympic City</b><br><sub>The city as shipped in 2003, running in Chrome</sub></td>
-<td align="center"><b>Launcher</b><br><sub>Quality, version, volume and controls, in the game's menu style</sub></td>
-</tr>
-<tr>
-<td><img src="docs/media/garage.png" alt="The car select screen with a yellow Golf GTI"></td>
-<td><img src="docs/media/phone.webp" alt="The game on a phone, with touch controls drawn as thin circles"></td>
-</tr>
-<tr>
-<td align="center"><b>Car select</b><br><sub>The original menus</sub></td>
-<td align="center"><b>Phones</b><br><sub>The same build, with touch controls</sub></td>
-</tr>
-</table>
-
-## Guides
-
-| Play | [Play online](https://nfsu.cc/blog/en/play-need-for-speed-underground-online.html) | [Controls](https://nfsu.cc/blog/en/need-for-speed-underground-controls-keyboard-gamepad-phone.html) | [Browsers, phones, settings](https://nfsu.cc/blog/en/browsers-phones-performance-settings.html) |
-|---|---|---|---|
-| **Game data** | [20-Car List](https://nfsu.cc/blog/en/need-for-speed-underground-car-list.html) | [26-Track Soundtrack](https://nfsu.cc/blog/en/need-for-speed-underground-soundtrack.html) | [33 PC Cheats](https://nfsu.cc/blog/en/need-for-speed-underground-cheat-codes.html) · [Career Guide](https://nfsu.cc/blog/en/need-for-speed-underground-career-events-guide.html) |
-| **How it runs** | [How it runs in a browser](https://nfsu.cc/blog/en/how-need-for-speed-underground-runs-in-a-browser-webassembly.html) | [Static recompilation](https://nfsu.cc/blog/en/static-recompilation-x86-to-webassembly.html) | [DirectX 9 and Windows on WebGPU](https://nfsu.cc/blog/en/directx-9-and-windows-on-webgpu.html) |
-| **Inside & press** | [RE Atlas (49 subsystems)](https://nfsu.cc/re/index.html) | [Engineering Devlog](https://nfsu.cc/devlog/index.html) | [Press Kit](https://nfsu.cc/press/index.html) · [All guides](https://nfsu.cc/blog/en/index.html) |
-
-## FAQ
-
-- **Is this an emulator or a remake?** Neither. `Speed.exe` (2003 PC, x86) is statically recompiled ahead of time into WebAssembly, so physics, AI rivals, menus, and career progression are the original game's code.
-- **Does it require WebGPU?** No. WebGPU is used when available, with an automatic WebGL 2 fallback (`web/webgpu_gl.js`) for older browsers and phones.
-- **Does it include the original soundtrack?** Yes, every song from the 2003 PC release is included.
-- **Where are saves stored?** Locally in your browser (`IndexedDB`), with one-click backup and restore in the launcher.
-
-## Repo map
-
-| Folder | [`tools/recomp`](tools/recomp) | [`host`](host) | [`web`](web) | [`census`](census) | [`docs/re`](docs/re) |
-|---|---|---|---|---|---|
-| Holds | The translator and the patches | Windows, DirectX and sound for the browser | The page, launcher, touch controls | Every function of `Speed.exe`, named | One note per system of the game |
-
-<details>
-<summary><b>Build and run</b></summary>
+You need your own copy of the game. `pc/Speed.exe` and `game/` aren't in the repo, and `build/`, `dist/`, `web/out/` are generated.
 
 ```sh
-.venv/bin/python tools/recomp/build.py web   # translate and compile
+.venv/bin/python tools/recomp/build.py web   # lift and compile
 tools/serve.py                               # serve on :5180
 node tools/webcheck.mjs --route              # boot check in headless Chrome
 ```
 
-The build needs a bought copy of the game on the machine.
+## Layout
 
-| Not in git | `pc/Speed.exe` | `game/` | `build/`, `dist/`, `web/out/` |
-|---|---|---|---|
-| Why | The original program stays out | Game data stays out | Made again by the build |
-
-</details>
+- [`tools/recomp`](tools/recomp): the lifter, the diff tester and the patches
+- [`host`](host): Windows, DirectX and sound for the browser
+- [`web`](web): the page, launcher and touch controls
+- [`census`](census): every function in `Speed.exe`, named
+- [`docs/re`](docs/re): one note per game subsystem
 
 ---
 
-<sub>Fan project for personal research, made from a bought copy of the game. `Speed.exe` and the game's install files are not stored in this repository. Not affiliated with or endorsed by Electronic Arts. Need for Speed is a trademark of Electronic Arts Inc.</sub>
+<sub>Fan project, made from a bought copy of the game. `Speed.exe` and the game files are not in this repository. Not affiliated with or endorsed by Electronic Arts. Need for Speed is a trademark of Electronic Arts Inc.</sub>
