@@ -2,14 +2,14 @@
 
 <a href="https://nfsu.cc"><img src="docs/media/banner.png" alt="Need for Speed Underground recompilado a WebAssembly: un Skyline azul en Olympic City de noche, corriendo en Chrome" width="100%"></a>
 
-# Need for Speed Underground: recompilación estática de x86 a WebAssembly
+# Need for Speed Underground en el navegador: x86 recompilado estáticamente a WebAssembly
 
-**`Speed.exe` (2003, PC, x86 de 32 bits) traducido función por función a C antes de tiempo y compilado a WebAssembly. Sin emulador, sin intérprete, sin JIT. Windows y DirectX 9 reconstruidos sobre WebGPU, Web Audio y Web Workers. En vivo en [nfsu.cc](https://nfsu.cc).**
+**Se juega en [nfsu.cc](https://nfsu.cc), en computadora y celular.** `Speed.exe` (2003, PC, x86 de 32 bits) se traduce función por función a C antes de tiempo y se compila a WebAssembly: sin emulador, sin intérprete, sin JIT, sin instalar. Windows y DirectX 9 están reconstruidos sobre WebGPU, Web Audio y Web Workers.
 
-![Destino](https://img.shields.io/badge/x86--32-%E2%86%92%20C%20%E2%86%92%20WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)
-![Gráficos](https://img.shields.io/badge/Direct3D%209-%E2%86%92%20WebGPU%20%C2%B7%20WebGL%202-8b949e?style=flat-square)
-![Verificado](https://img.shields.io/badge/diff--tested-vs%20Unicorn-8b949e?style=flat-square)
-<a href="https://nfsu.cc"><img src="https://img.shields.io/badge/%E2%96%B6%20en%20vivo-nfsu.cc-3fb950?style=flat-square" alt="En vivo en nfsu.cc"></a>
+<img src="docs/media/badges/target.svg" alt="x86-32 a C a WebAssembly">
+<img src="docs/media/badges/graphics.svg" alt="Direct3D 9 a WebGPU y WebGL 2">
+<img src="docs/media/badges/verified.svg" alt="Probado contra Unicorn">
+<a href="https://nfsu.cc"><img src="docs/media/badges/play.svg" alt="Se juega en nfsu.cc"></a>
 
 [English](README.md) · **Español** · por [Caliko06](https://github.com/Caliko06)
 
