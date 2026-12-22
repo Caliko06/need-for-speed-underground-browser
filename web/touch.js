@@ -3,16 +3,18 @@
 // cursor stays parked off screen (OWNER 2026-11-15: no PC cursor on a phone); only a tap on a menu option borrows it for that tap.
 // Keys are the game's default action table (exe 0x702c98, docs/re/hud_input.md): arrows steer / gas / brake, Left Shift handbrake,
 // Space nitrous, A / Z shift up / down, C camera, R reset car, Esc pause; menus: arrows, Enter select, Esc back.
+// A save can carry other drive keys (the game's own Controls screen: W A S D): the drive layout reads them (driveDik).
 // It steps aside when a real keyboard key or a gamepad is used, and comes back on the next touch.
 // Layouts, chosen by the game itself: web/boot.js passes each "flow fe" line (host/d3d9.c flow_log: the front-end
 // packages on screen) as window.RN_FE + an 'rn-fe' event, and "flow manual" as window.RN_MANUAL.
 //   drive: only HUD_*.fng / drag_HUD*.fng / Chyron*.fng are up. Left thumb: two arrows (the whole left half steers, by the side of
 //          their middle the thumb is on). Right thumb: GAS and BRAKE above the game's tachometer, NITROUS beside it (it holds the
 //          gas too: one thumb cannot hold both). HANDBRAKE only in a drift race, SHIFT - / + only in a drag race or with the manual
-//          gearbox. Top centre: camera, pause, reset car. (OWNER 2026-11-15: no automatic gas; essential buttons; the tachometer stays in its corner.)
+//          gearbox. Top centre: camera, pause, reset car. Essential buttons only; the tachometer stays in its corner.
 //   menu : any other package (menus, MU_Pause*, post race). Left, up, down in the left margin; right, BACK, OK in the right one (the menus keep the centred 4:3 column). BACK is Esc + Backspace
 //          (web/pad.js PAD_DIK.back). A tap on the menu itself picks the option under the finger (web/input.js tapAt); a
 //          sideways slide anywhere else is left / right (car and option pickers). With no package up (intro movies) a touch is Enter.
+//          The Quick Race car picker adds CUSTOMIZE (C): the game's own legend for it takes a tap, but is ~17 px tall on a phone.
 //   wait : PC_Loading.fng. Nothing but the top bar.
 // One composition with the game's own HUD (OWNER 2026-11-15, plan.json rejected: the two were placed by separate rules): every
 // place and size is in the HUD's own unit, --t-h = 1/480 of the picture's height, from the side the HUD starts at (--t-i). fit()
@@ -63,11 +65,15 @@ function startTouch(input) {
     /* menu: the game's menus sit in the centred 4:3 column, so the buttons keep to the margins: up over down left, BACK over OK right */
     #touch .nav { --d: 92; --x: 14; } #touch .nav.up { --y: 262; } #touch .nav.dn { --y: 364; } #touch .nav.lt, #touch .nav.rg { --y: 160; }
     #touch .ok { --d: 92; --y: 364; --x: 14; } #touch .back { --d: 92; --y: 262; --x: 14; }
+    #touch .cust { --d: 92; --y: 66; --x: 14; display: none; font-size: max(9px, calc(var(--t-h) * 12)); } #touch[data-c="1"] .cust { display: flex; }
     /* small circles on top. drive: pause, centre. menus: full screen left, options (web/overlay.js) right */
     #touch .top { top: var(--t-t); width: var(--t-s); height: var(--t-s); }
     /* camera and reset car flank the pause (OWNER 2026-11-15: both back, as word buttons) */
     #touch .cam, #touch .resp { --d: 72; top: var(--t-t); font-size: max(9px, calc(var(--t-h) * 12)); }
     #touch .cam { left: calc(50% - var(--t-s) / 2 - 14px - var(--t-h) * 72); } #touch .resp { left: calc(50% + var(--t-s) / 2 + 14px); }
+    /* MAP: only while the open city is driven (data-w, from web/map.js' rn-map event). Never under 48 px: it is a thumb's target. */
+    #touch .map { --d: 72; top: var(--t-t); min-width: 48px; min-height: 48px; left: calc(50% + var(--t-s) / 2 + 28px + max(48px, var(--t-h) * 72)); display: none; font-size: max(9px, calc(var(--t-h) * 12)); }
+    #touch[data-w="1"] .map { display: flex; }
     #touch .pause { left: calc(50% - var(--t-s) / 2); } #touch .fs { left: max(16px, var(--t-i)); }
     #touch[data-m=drive] .fs, #touch.fsok .fs, body[data-touch=drive] #ov-btn { display: none !important; }
     #ov-btn { position: fixed !important; top: var(--t-t) !important; right: max(16px, var(--t-i)) !important; width: var(--t-s) !important; height: var(--t-s) !important; opacity: 1 !important;
@@ -94,9 +100,9 @@ function startTouch(input) {
       <div class="b lf mk l">${I.left}</div><div class="b lf mk r">${I.right}</div>
       ${btn('lf gdn', '<span>SHIFT<br>−</span>', 'gdn', 'Shift down')}${btn('lf gup', '<span>SHIFT<br>+</span>', 'gup', 'Shift up')}
       ${btn('rt gas', 'GAS', 'up', 'Gas')}${btn('rt brake', 'BRAKE', 'down', 'Brake')}${btn('rt nitro', 'NITROUS', 'space,up', 'Nitrous')}${btn('rt hand', '<span>HAND<br>BRAKE</span>', 'lshift', 'Handbrake')}
-      ${btn('top pause', I.pause, 'esc', 'Pause')}${btn('cam', 'CAMERA', 'camera', 'Camera')}${btn('resp', 'RESET', 'respot', 'Reset car')}
+      ${btn('top pause', I.pause, 'esc', 'Pause')}${btn('cam', 'CAMERA', 'camera', 'Camera')}${btn('resp', 'RESET', 'respot', 'Reset car')}<div class="b map" data-map="1" role="button" aria-label="City map">MAP</div>
     </div><div class="g menu">
-      <div class="sw"></div>${btn('lf nav up', I.up, 'up', 'Up')}${btn('lf nav dn', I.down, 'down', 'Down')}${btn('lf nav lt', I.left, 'left', 'Left')}${btn('rt nav rg', I.right, 'right', 'Right')}${btn('rt ok', 'OK', 'enter', 'OK')}${btn('rt back', 'BACK', 'esc,back', 'Back')}
+      <div class="sw"></div>${btn('lf nav up', I.up, 'up', 'Up')}${btn('lf nav dn', I.down, 'down', 'Down')}${btn('lf nav lt', I.left, 'left', 'Left')}${btn('rt nav rg', I.right, 'right', 'Right')}${btn('rt ok', 'OK', 'enter', 'OK')}${btn('rt back', 'BACK', 'esc,back', 'Back')}${btn('lf cust', 'CUSTOMIZE', 'camera', 'Customize car')}
     </div><div class="b top fs" data-fs="1" role="button" aria-label="Pantalla completa">${I.fs}</div><div class="tip"></div>`;
   document.body.appendChild(root);
   // The picture: the canvas keeps the back buffer's aspect inside the window (object-fit: contain, web/index.html), and the game's HUD
@@ -147,6 +153,21 @@ function startTouch(input) {
     const up = () => { if (!count.get(d)) input.key(d, false); };
     wait > 0 ? setTimeout(up, wait) : up();
   };
+  // The key the game listens to for a drive action now. The engine keeps the player's maps in /save (host/dinput8.c save_map), lines "<map guid> <semantic>
+  // <object>": semantic = 0x81000400 | the default DIK, object = the bound DIK << 8 | 4. Read when the drive layout comes up (Controls is a menu, so a
+  // rebind always passes here). Only the bound key goes down: W A S D sent blindly on top of the arrows would shift up (A is Shift Up by default).
+  const GAME_MAP = '3491585a874691306f23689dc2c8216d';   // "NFS Underground Game"; the menus have their own map and keep the arrows
+  let bound = new Map();
+  const readBinds = () => {
+    bound = new Map();
+    let text = '';
+    try { text = window.RN_M.FS.readFile('/save/DirectInput user maps.txt', { encoding: 'utf8' }); } catch { return; }   // no file: the defaults
+    for (const l of text.split('\n')) {
+      const [guid, sem, obj] = l.trim().split(' '), s = parseInt(sem, 16), o = parseInt(obj, 16);
+      if (guid === GAME_MAP && (s >>> 8) === 0x810004 && (o & 0xff) === 4) bound.set(s & 0xff, (o >>> 8) & 0xff);
+    }
+  };
+  const driveDik = d => (root.dataset.m === 'drive' && bound.get(d)) || d;
   const swap = (old, keys) => { for (const d of old) if (!keys.has(d)) release(d); for (const d of keys) if (!old.has(d)) press(d); return keys; };
   const shown = () => root.style.display !== 'none';
   const driving = () => shown() && !document.hidden && root.dataset.m === 'drive';
@@ -155,13 +176,14 @@ function startTouch(input) {
   let zl = null, zKeys = new Set();
   const zoneSync = () => {
     const k = new Set();
+    let side = 0;
     if (driving() && zl) {
       const x = zl.x - (mkL.getBoundingClientRect().right + mkR.getBoundingClientRect().left) / 2;
-      if (x < -TOUCH_STEER_DEAD_PX) k.add(D.left);
-      if (x > TOUCH_STEER_DEAD_PX) k.add(D.right);
+      if (x < -TOUCH_STEER_DEAD_PX) { k.add(driveDik(D.left)); side = -1; }
+      if (x > TOUCH_STEER_DEAD_PX) { k.add(driveDik(D.right)); side = 1; }
     }
     zKeys = swap(zKeys, k);
-    mkL.classList.toggle('on', k.has(D.left)); mkR.classList.toggle('on', k.has(D.right));
+    mkL.classList.toggle('on', side < 0); mkR.classList.toggle('on', side > 0);
   };
 
   // Menus: a sideways slide on the open screen is one left / right step per TOUCH_SWIPE_PX.
@@ -176,6 +198,7 @@ function startTouch(input) {
     p.el.classList.remove('on');
     swap(p.keys, new Set());
     ptr.delete(e.pointerId);
+    if (p.map && e.type === 'pointerup') window.RN_MAP?.toggle();
   };
   root.addEventListener('pointerdown', e => {
     const el = e.target.closest('.b, .z, .sw');
@@ -183,6 +206,10 @@ function startTouch(input) {
     e.preventDefault();
     if (el.dataset.fs) { goFull(); return; }
     try { el.setPointerCapture(e.pointerId); } catch {}   // the pointer can be gone already (a very short tap): the keys still go down and up
+    if (el.dataset.map) {   // opens on the finger's way up: opening on the way down would leave the map's own buttons under a finger still on the glass
+      navigator.vibrate?.(8); el.classList.add('on'); ptr.set(e.pointerId, { el, keys: new Set(), map: true });
+      return;
+    }
     if (el.classList.contains('z')) { zl = { id: e.pointerId, x: e.clientX }; zoneSync(); return; }
     if (el.classList.contains('sw')) {
       if (!(window.RN_FE || []).length) tapKey(D.enter);   // intro movies: no package to move in
@@ -192,7 +219,7 @@ function startTouch(input) {
     if (el.classList.contains('pause')) releaseAll();   // a gas still held would reach the pause list as 'up' and move its choice (seen: Leave Race)
     navigator.vibrate?.(8);   // Android; an iPhone's Safari has no vibration
     el.classList.add('on');
-    ptr.set(e.pointerId, { el, keys: swap(new Set(), new Set((el.dataset.k || '').split(',').filter(Boolean).map(n => D[n]))) });
+    ptr.set(e.pointerId, { el, keys: swap(new Set(), new Set((el.dataset.k || '').split(',').filter(Boolean).map(n => driveDik(D[n])))) });
   });
   root.addEventListener('pointermove', e => {
     if (zl?.id === e.pointerId) { zl.x = e.clientX; zoneSync(); }
@@ -204,10 +231,14 @@ function startTouch(input) {
   const layout = () => {
     const fe = window.RN_FE || [], m = touchLayout(fe), r = touchRace(fe);
     root.dataset.r = r; root.dataset.g = r === 'drag' || window.RN_MANUAL ? 1 : 0;   // drift: handbrake; drag or manual gearbox: shift
+    root.dataset.c = fe.some(p => p.startsWith('MU_QuickRaceCarSelect')) && !fe.some(p => p.startsWith('GenericDialog')) ? 1 : 0;
     if (m === root.dataset.m) return;
-    releaseAll(); root.dataset.m = document.body.dataset.touch = m; zoneSync();
+    releaseAll(); if (m === 'drive') readBinds(); root.dataset.m = document.body.dataset.touch = m; zoneSync();
   };
   addEventListener('rn-fe', layout);
+  // web/map.js: the city is driven or left (the MAP button), the map opened or closed (a gas or a wheel still held must not drive on under it).
+  const city = () => { root.dataset.w = window.RN_CITY_ACTIVE && window.RN_MAP ? 1 : 0; releaseAll(); };
+  addEventListener('rn-map', city); city();
   // The options panel (web/overlay.js) reads and changes the choices; they apply at once.
   const apply = () => {
     document.documentElement.style.setProperty('--t-o', S.o / 100);

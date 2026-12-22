@@ -4,7 +4,7 @@
 'use strict';
 const GPU_TARGET = 1, GPU_CLEAR = 2, GPU_PRESENT = 3, GPU_DRAW = 4, GPU_SHADER = 5, GPU_DECL = 6, GPU_TEXTURE = 7,
   GPU_TEXDATA = 8, GPU_TEXKEY = 9, GPU_CUBE = 10, GPU_FXAA = 11, GPU_SKIN = 12,
-  GPU_BUFFER = 13, GPU_BUFDATA = 14, GPU_LIVERY = 15;
+  GPU_BUFFER = 13, GPU_BUFDATA = 14, GPU_LIVERY = 15, GPU_FREE = 16;
 const D_TOPO = 0, D_NVERT = 1, D_NIDX = 2, D_STRIDE = 3, D_VS = 4, D_PS = 5, D_DECL = 6, D_RT = 7, D_DS = 8, D_VP = 9,
   D_SC = 15, D_ZEN = 19, D_ZWRITE = 20, D_ZFUNC = 21, D_CULL = 22, D_BLEND = 23, D_SRCB = 24, D_DSTB = 25, D_BOP = 26,
   D_SEPA = 27, D_SRCBA = 28, D_DSTBA = 29, D_BOPA = 30, D_BFACTOR = 31, D_CWRITE = 32, D_AFUNC = 33, D_AREF = 34,
@@ -24,30 +24,99 @@ const ADDRESS = [null, 'repeat', 'mirror-repeat', 'clamp-to-edge'];
 const VFMT = ['float32', 'float32x2', 'float32x3', 'float32x4', 'unorm8x4-bgra', null, null, null, 'unorm8x4',
   'snorm16x2', 'snorm16x4', 'unorm16x2', 'unorm16x4', null, null, 'float16x2', 'float16x4'];
 
-async function startGpu(M, canvas, report, onFrame) {
+// Only long-lived mailbox data needs CPU backing. Targets (including reflection cube faces)
+// are redrawn by the game. Frame uniforms/geometry, pipelines and bind groups are derived again.
+const RESOURCE_OP = [];
+for (const op of [GPU_TARGET, GPU_SHADER, GPU_DECL, GPU_TEXTURE, GPU_TEXDATA, GPU_TEXKEY,
+  GPU_CUBE, GPU_SKIN, GPU_BUFFER, GPU_BUFDATA, GPU_LIVERY, GPU_FREE]) RESOURCE_OP[op] = true;
+
+class GpuResources {
+  // on: keep CPU copies to rebuild after a GPU loss (43-85 MiB in a race, measured 2026-12-04). Off on phones under 4 GB and
+  // on touch devices that hide their RAM (iOS): the 2 GB phones already fail to reserve wasm memory, and Android GPU losses
+  // came from 4-8 GB phones (18 of 21 Android GPU-loss reports had deviceMemory 4 or 8, 2026-12-02..04).
+  constructor(on) { this.on = on; }
+  images = new Map();
+  buffers = new Map();
+  shaders = new Map();
+  decls = new Map();
+  skinMips = new WeakSet();
+
+  remember(w, commands) {
+    if (!this.on) return;
+    for (const i of commands) {
+      const op = w[i] & 255, end = i + 1 + (w[i] >>> 8), a = i + 1, id = w[a];
+      const opCopy = () => w.slice(i, end);
+      if (op === GPU_TARGET || op === GPU_TEXTURE || op === GPU_CUBE) {
+        this.images.delete(id);
+        if (op === GPU_CUBE) for (let k = 0; k < 6; k++) this.images.delete(w[a + 2] + k);
+        this.images.set(id, { def: opCopy(), mips: op === GPU_TEXTURE ? new Map() : null });
+      } else if (op === GPU_TEXDATA) {
+        const image = this.images.get(id), level = w[a + 1], old = image.mips.get(level);
+        if (old?.length === end - i && !this.skinMips.has(old)) old.set(w.subarray(i, end));
+        else image.mips.set(level, opCopy());
+      } else if (op === GPU_TEXKEY) {
+        this.images.get(id).key = opCopy();
+      } else if (op === GPU_BUFFER) {
+        this.buffers.set(id, { def: opCopy(), bytes: new Uint8Array(Math.max(4, w[a + 1])) });
+      } else if (op === GPU_BUFDATA) {
+        this.buffers.get(id).bytes.set(new Uint8Array(w.buffer, w.byteOffset + 4 * (a + 3), w[a + 2]), w[a + 1]);
+      } else if (op === GPU_SHADER) {
+        this.shaders.set(id, opCopy());
+      } else if (op === GPU_DECL) {
+        this.decls.set(id, opCopy());
+      } else if (op === GPU_SKIN) {
+        const image = this.images.get(id);
+        if (!image || RN_Q.get('skinhd') === '0') continue;
+        const sources = new Map();
+        for (let k = 0; k < w[a + 2]; k++) for (let j = 0; j < 2; j++) {
+          const source = w[a + 3 + 7 * k + j];
+          const input = this.images.get(source);
+          if (input?.mips) {
+            const mip = input.mips.get(0);
+            if (mip) this.skinMips.add(mip);
+            sources.set(source, { def: input.def, mip });
+          }
+        }
+        image.skin = opCopy();
+        image.sources = sources;
+        image.livery = null;
+      } else if (op === GPU_LIVERY) {
+        const image = this.images.get(id);
+        if (image?.skin) image.livery = opCopy();
+      } else if (op === GPU_FREE) {
+        (w[a + 1] === GPU_BUFFER ? this.buffers : this.images).delete(id);
+      }
+    }
+  }
+
+  get bytes() {
+    let size = 0;
+    for (const { mips } of this.images.values()) if (mips)
+      for (const mip of mips.values()) size += mip.byteLength;
+    for (const { bytes } of this.buffers.values()) size += bytes.byteLength;
+    return size;
+  }
+}
+
+// image: web/snap.js, the resources of the running game this one continues.
+// Chrome under 100 and Safari under 15.4 lack it (6 stops 2026-12-13..19).
+AbortSignal.prototype.throwIfAborted ??= function () { if (this.aborted) throw this.reason; };
+async function startGpu(M, canvas, report, onFrame, image) {
   if (!navigator.gpu) throw new Error('WebGPU no disponible en este navegador (hace falta Chrome/Edge 113+, Safari 26+ o Firefox 145+ en Mac Apple Silicon)');
+  const gl = !!navigator.gpu.gpu_js;
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('WebGPU: sin adaptador');
-  // Which GPU drew (the Pod's Chrome must get the NVIDIA, not SwiftShader).
-  report(`gpu.js: adapter ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} ${adapter.info?.description || ''}`);
-  // timestamp-query (when the adapter has it): GPU time of each frame's passes, reported with the frame log (gpu.js ts).
-  const TS = adapter.features.has('timestamp-query');
-  // texture-compression-bc (Apple and desktop GPUs have it): the remaster pack in BC7 (loadDds).
-  const BC = adapter.features.has('texture-compression-bc');
-  // S3TC: DXT textures stay BC1/2/3 (host/d3d9.c RN_S3TC). The WebGL 2 shim has no texture-compression-bc, so it names its own feature.
-  const S3 = BC || adapter.features.has('rn-s3tc');
-  const device = await adapter.requestDevice({ requiredFeatures: [...(TS ? ['timestamp-query'] : []), ...(BC ? ['texture-compression-bc'] : [])] });
-  device.addEventListener('uncapturederror', e => report('webgpu: ' + e.error.message));
-  // Chrome <131 and iOS 26.0.1 WebGPU reject 'unorm8x4-bgra' in createRenderPipeline; probe once and swizzle D3DCOLOR in VS if absent.
-  let hasBgraVtx = !!navigator.gpu.gpu_js;
-  if (!hasBgraVtx) {
-    try {
-      const m = device.createShaderModule({ code: '@vertex fn vs(@location(0) c: vec4f) -> @builtin(position) vec4f { return c; } @fragment fn fs() -> @location(0) vec4f { return vec4f(0.0); }' });
-      device.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: 'vs', buffers: [{ arrayStride: 4, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm8x4-bgra' }] }] }, fragment: { module: m, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] } });
-      hasBgraVtx = true;
-    } catch {}
-    if (!hasBgraVtx) report('gpu.js: unorm8x4-bgra unsupported, swizzling D3DCOLOR in VS');
-  }
+  // The game chooses its texture upload format once at boot.
+  const bc = adapter.features.has('texture-compression-bc');
+  const s3 = bc || adapter.features.has('rn-s3tc');
+  const ctx = canvas.getContext('webgpu');
+  const box = M._rn_gpu_mailbox() >> 2; // seq, done, ptr[2], len[2]
+  const wakeGpu = () => M.rnNoSab ? M.rnWakeGpu?.() : Atomics.notify(M.HEAP32, box);
+  const snapshot = new GpuResources(navigator.deviceMemory >= 4 || (!navigator.deviceMemory && !RN_APP.coarse));
+  globalThis.RN_GPU_RESOURCES = snapshot;      // web/snap.js keeps them with the game's memory
+  if (image) RN_SNAP.unpackGpu(snapshot, image.meta.gpu, image.gpu);
+  report(`gpu.js: recuperación tras perder la GPU ${snapshot.on ? 'activa' : 'apagada (poca RAM)'}`);
+  const pace = globalThis.RN_PACE = { shown: 0, dropped: 0 };
   // ?apicount=1 (debug): WebGPU calls per frame list, reported with the frame log (wraps the prototypes).
   const apiN = {};
   if (RN_Q.get('apicount') === '1') {
@@ -57,14 +126,12 @@ async function startGpu(M, canvas, report, onFrame) {
     wrap(GPUQueue.prototype, ['writeBuffer', 'writeTexture']);
     wrap(GPUCommandEncoder.prototype, ['beginRenderPass']);
   }
-  // A lost device (GPU reset, iOS reclaiming a background tab) stops drawing for good: say so instead of a frozen frame.
-  device.lost.then(i => { if (i.reason !== 'destroyed') report(`STOP webgpu: se perdió la GPU (${i.reason || '?'}: ${i.message}). Recarga la página.`); });
   // ?watchdog=1 (probe, OFF by default; w1 2026-11-05): in Safari the page's main thread stopped 15 times in 24 min, for
   // 20-113 s each (rAF, timers and the log all stopped, no visibilitychange; F10 nfsu-session-2026-11-05T20-46-57). A worker
   // watches a heartbeat the main thread bumps every 100 ms and writes to build/web.log with its own fetch: how long the
   // main thread stopped, its phase (1 pump runs a frame list, 2 rAF present, 3 telemetry flush, 4 pump in waitAsync,
   // 5 pump yielding a task, 0 other) and the pump turns meanwhile (turns that go on while timers starve = a microtask loop).
-  const WD = RN_Q.get('watchdog') === '1' ? new Int32Array(new SharedArrayBuffer(16)) : null;   // heartbeat, phase, pump turns
+  const WD = !M.rnNoSab && RN_Q.get('watchdog') === '1' ? new Int32Array(new SharedArrayBuffer(16)) : null;   // heartbeat, phase, pump turns
   globalThis.RN_WD = WD;
   if (WD) {
     setInterval(() => Atomics.add(WD, 0, 1), 100);
@@ -92,10 +159,216 @@ async function startGpu(M, canvas, report, onFrame) {
     new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))).postMessage([WD, location.origin + '/log', performance.timeOrigin]);
     report('watchdog: on (?watchdog=1)');
   }
-  const ctx = canvas.getContext('webgpu');
-  const box = M._rn_gpu_mailbox() >> 2;     // u32 index: seq, done, ptr[2], len[2]
-  const H = () => M.HEAPU32;                // the view of the shared wasm memory
+  async function open(currentAdapter, replay) {
+    if (!currentAdapter || (bc && !currentAdapter.features.has('texture-compression-bc')))
+      throw new Error('WebGPU: sin adaptador compatible con las texturas de la partida');
+    const requiredFeatures = [...(bc ? ['texture-compression-bc'] : []),
+      ...(currentAdapter.features.has('timestamp-query') ? ['timestamp-query'] : [])];
+    const device = await currentAdapter.requestDevice({ requiredFeatures });
+    const lifetime = new AbortController(), { signal } = lifetime;
+    device.lost.then(info => {
+      lifetime.abort(info);
+      // Wake the page even when the game has no outstanding list.
+      wakeGpu();
+    });
+    device.addEventListener('uncapturederror', e => {
+      if (!signal.aborted) report('webgpu: ' + e.error.message);
+    });
+    try {
+      const renderer = await createGpuRenderer(M, canvas, ctx, device, s3, report, pace, signal, snapshot);
+      signal.throwIfAborted();
+      if (replay) {
+        renderer.restore();
+        await device.queue.onSubmittedWorkDone();
+        signal.throwIfAborted();
+      }
+      return { ...renderer, device, signal };
+    } catch (e) {
+      if (!signal.aborted) {
+        lifetime.abort(e);
+        if (gl) device._glEvents?.abort();
+        else device.destroy();
+      }
+      throw e;
+    }
+  }
+
+  report(`gpu.js: adapter ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''} ${adapter.info?.description || ''}`);
+  let active = await open(adapter, !!image);
+  if (image) report(`gpu.js: ${snapshot.images.size} images, ${snapshot.buffers.size} buffers, ${snapshot.shaders.size} shaders back`);
+  const untilVisible = async () => {
+    while (document.hidden) await new Promise(resolve =>
+      document.addEventListener('visibilitychange', resolve, { once: true }));
+  };
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function recover(oldDevice, { reason, message }) {
+    if (!snapshot.on) throw new Error(`se perdió la GPU (${reason}: ${message}). Recarga la página.`);
+    report(`gpu.js: GPU perdida (${reason}: ${message}), esperando para restaurar`);
+    // WebGL restores the context on the same canvas. Its restored event is the point at
+    // which fresh GL handles can be allocated. Native WebGPU needs a fresh adapter/device.
+    if (gl) await oldDevice._restored;
+    ctx.unconfigure();
+    let error;
+    for (const ms of [0, 250, 1000]) {
+      if (ms) await delay(ms);
+      await untilVisible();
+      try {
+        const next = await open(gl ? adapter : await navigator.gpu.requestAdapter(), true);
+        report(`gpu.js: GPU restaurada (${snapshot.images.size} imágenes, ${snapshot.buffers.size} búferes, ${(snapshot.bytes / 1048576).toFixed(1)} MiB)`);
+        return next;
+      } catch (e) { error = e; }
+    }
+    throw new Error(`se perdió la GPU (${error?.message || error}). Recarga la página.`);
+  }
+
+  let displayError = null;
+  const presentNow = RN_Q.get('present') === 'now';
+  function show(ts) {
+    if (RN_APP.state === 'stop') return;
+    requestAnimationFrame(show);
+    if (!active || active.signal.aborted || active.device._gl?.isContextLost() || displayError) return;
+    const wdWas = WD ? WD[1] : 0;
+    if (WD) WD[1] = 2;
+    try { active.showQueued(ts); }
+    catch (e) { displayError = e; wakeGpu(); }
+    finally { if (WD) WD[1] = wdWas; }
+  }
+  if (!presentNow) requestAnimationFrame(show);
+
+  let frames = 0, presents = 0, apiFrames = 0;
+  const hold = Number(RN_Q.get('hold')) || 0;
+  const steerLog = /RN_STEERLOG/.test(location.search);
+  const apiReport = () => {
+    const n = frames - apiFrames; if (!n || !Object.keys(apiN).length) return '';
+    const r = '; api/frame ' + Object.entries(apiN).sort().map(([k, v]) => `${k} ${(v / n).toFixed(1)}`).join(' ');
+    for (const k in apiN) apiN[k] = 0; apiFrames = frames; return r;
+  };
+  const ch = new MessageChannel();
+  let yielded;
+  ch.port1.onmessage = () => yielded();
+  const yieldTask = () => new Promise(f => { yielded = f; ch.port2.postMessage(0); });
+
+  // Keep the worker at Present while paused or recovering. Never acknowledge an unread list.
+  let held = null, letGo;
+  const sync = s => {
+    if (s === 'paused') held ||= new Promise(f => letGo = f);
+    else if (held) { letGo(); held = null; }
+    if (s === 'stop') wakeGpu();
+  };
+  RN_APP.on(sync);
+  sync(RN_APP.state);
+  try {
+    while (RN_APP.state !== 'stop') {
+      if (active.signal.aborted) {
+        const { device, signal } = active;
+        active = null;
+        active = await recover(device, signal.reason);
+        displayError = null;
+      }
+      if (held) {
+        await held;
+        continue;
+      }
+      if (WD) WD[2]++;
+      const h = M.HEAP32, seq = Atomics.load(h, box);
+      try {
+        if (active.device._gl?.isContextLost()) {
+          await active.device.lost;
+          continue;
+        }
+        if (displayError) throw displayError;
+        if (WD) WD[1] = 1;
+        while (Atomics.load(h, box + 1) < seq && !(hold && presents >= hold)) {
+          const k = Atomics.load(h, box + 1) + 1;
+          const words = M.HEAPU32.subarray(h[box + 2 + (k & 1)] >>> 2,
+            (h[box + 2 + (k & 1)] >>> 2) + h[box + 4 + (k & 1)]);
+          const t = performance.now();
+          const s = active.run(words);
+          onFrame?.(s, t, performance.now() - t);
+          frames++;
+          if (s.present) presents++;
+          if (s.present && steerLog) {
+            const p = presents;
+            active.device.queue.onSubmittedWorkDone().then(() =>
+              report(`page present ${p} start ${t.toFixed(1)} done ${performance.now().toFixed(1)}`)).catch(() => {});
+          }
+          if (frames <= 3 || frames % 300 === 0)
+            report(`gpu.js: frame ${frames}: ${s.clears} clears, ${s.draws} draws, uni ${s.uniKb} KB, present ${s.present}` +
+              active.frameReport(frames) + apiReport());
+          Atomics.store(h, box + 1, k);
+          if (M.rnNoSab) { M.rnGpuAck?.(); M.rnGpuAck = null; }
+          else Atomics.notify(h, box + 1);
+        }
+      } catch (e) {
+        // A loss may surface first as an exception in getCurrentTexture or a GL call.
+        // Give the loss event a task turn before treating it as a renderer bug.
+        await Promise.race([active.device.lost, delay(100)]);
+        if (active.signal.aborted) continue;
+        throw e;
+      }
+      if (hold && presents >= hold) { await delay(100); continue; }
+      if (Atomics.load(h, box + 1) < Atomics.load(h, box)) {
+        if (WD) WD[1] = 5;
+        await yieldTask();
+      } else if (M.rnNoSab) {
+        // No shared heap. Submit runs on this same event loop, so registering
+        // the resolver after checking seq cannot miss an intervening submission.
+        await new Promise(resolve => { M.rnWakeGpu = resolve; });
+        M.rnWakeGpu = null;
+      } else if (typeof Atomics.waitAsync === 'function') {
+        const r = Atomics.waitAsync(h, box, seq);
+        if (WD) WD[1] = r.async ? 4 : 5;
+        if (r.async) await r.value; else await yieldTask();
+      } else {
+        if (WD) WD[1] = 4;
+        await delay(1);
+      }
+    }
+  } catch (e) {
+    active = null;
+    report('STOP gpu.js: ' + (e?.message || String(e)));
+  }
+}
+
+async function createGpuRenderer(M, canvas, ctx, device, S3, report, RN_PACE, signal, snapshot) {
+  const TS = device.features.has('timestamp-query');
+  const BC = device.features.has('texture-compression-bc');
+  // Chrome <131 and iOS 26.0.1 WebGPU reject 'unorm8x4-bgra' in createRenderPipeline; probe once and swizzle D3DCOLOR in VS if absent.
+  let hasBgraVtx = !!navigator.gpu.gpu_js;
+  if (!hasBgraVtx) {
+    try {
+      const m = device.createShaderModule({ code: '@vertex fn vs(@location(0) c: vec4f) -> @builtin(position) vec4f { return c; } @fragment fn fs() -> @location(0) vec4f { return vec4f(0.0); }' });
+      device.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: 'vs', buffers: [{ arrayStride: 4, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm8x4-bgra' }] }] }, fragment: { module: m, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] } });
+      hasBgraVtx = true;
+    } catch {}
+    if (!hasBgraVtx) report('gpu.js: unorm8x4-bgra unsupported, swizzling D3DCOLOR in VS');
+  }
+  // ?rscale=0.5..1.0 (default 1.0): scale full-screen render targets internally while GPU_PRESENT upscales to full display size via CAS.
+  const RSCALE_Q = RN_Q.get('rscale');
+  const RSCALE_RAW = RSCALE_Q !== null && RSCALE_Q !== '' ? Number(RSCALE_Q) : 1;
+  const RSCALE = Number.isFinite(RSCALE_RAW) ? Math.min(1, Math.max(0.5, RSCALE_RAW)) : 1;
+  const [bbW, bbH] = (M.ENV?.RN_SCREEN || '').split('x').map(Number);
+  const isScreenTarget = (w, h) => RSCALE < 1 && (bbW && bbH ? (w === bbW && h === bbH) : (w >= 640 && h >= 360));
+  const rscaleDim = d => Math.max(2, 2 * Math.round(d * RSCALE / 2));
+  if (RSCALE < 1) report(`gpu.js: rscale ${RSCALE.toFixed(2)}`);
+  const get = url => fetch(url, { signal });
   const res = new Map();                    // id -> {tex, w, h, depth} (targets and textures)
+  // RN_MIPSKIP running totals (host/d3d9.c sends both original and actual texture shape in GPU_TEXTURE words 5..9).
+  const mipLog = M.ENV?.RN_MIPSKIP !== undefined;
+  const mipStats = { live: 0, base: 0, created: 0, createdBase: 0, skipped: 0, kept: 0, unfilled: 0 };
+  function gpuTexBytes(w, h, levels, fmt) {
+    const bc = fmt ? (fmt === 1 ? 8 : 16) : 0;
+    let n = 0;
+    for (let l = 0; l < levels; l++) {
+      const lw = Math.max(1, w >> l), lh = Math.max(1, h >> l);
+      n += bc ? Math.ceil(lw / 4) * Math.ceil(lh / 4) * bc : lw * lh * 4;
+    }
+    return n;
+  }
+  const dropTexBytes = t => { if (t?.texBytes) { mipStats.live -= t.texBytes; mipStats.base -= t.baseBytes; } };
+  const noteUse = img => {
+    if (img?.skip && !img.hasBase && !img.unfilledWarned) { img.unfilledWarned = true; mipStats.unfilled++; }
+  };
   const shaders = new Map(), decls = new Map();
   let canvasSize = '';
   const fail = msg => { throw new Error('gpu.js: ' + msg); };
@@ -108,14 +381,18 @@ async function startGpu(M, canvas, report, onFrame) {
   // frame shows the oldest one (at most QMAX queued: a hidden page or a slow screen drops the oldest).
   // ?present=now = the old way (canvas on submit). RN_PACE counts what reached the screen (web/telemetry.js 'vsync').
   const PRESENT_NOW = RN_Q.get('present') === 'now', QMAX = 3;
-  const RN_PACE = globalThis.RN_PACE = { shown: 0, dropped: 0 };
   const shownQ = [], freeQ = [];
   let qSize = '';
   const queueTex = (w, h) => {
     const s = `${w}x${h}`;
     if (s !== qSize) { for (const q of freeQ) q.tex.destroy(); freeQ.length = 0; qSize = s; }
-    return freeQ.pop() || { w, h, tex: device.createTexture({ size: [w, h], format: 'rgba8unorm',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }) };
+    let q = freeQ.pop();
+    if (!q) {
+      const tex = device.createTexture({ size: [w, h], format: 'rgba8unorm',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+      q = { w, h, tex, view: tex.createView() };
+    }
+    return q;
   };
   const recycle = q => { if (`${q.w}x${q.h}` === qSize) freeQ.push(q); else q.tex.destroy(); };
   // Race frames on the display grid (ON by default since 2026-11-14, ?pace=0 off; th0mk/nfsu2-web framerate.c). Headless WORLD race,
@@ -125,12 +402,6 @@ async function startGpu(M, canvas, report, onFrame) {
   const PACE = RN_Q.get('pace') !== '0';
   let paceBox = 0, paceT = 0, paceP = 0;
   function showQueued(ts) {
-    requestAnimationFrame(showQueued);
-    const wdWas = WD ? WD[1] : 0;
-    if (WD) WD[1] = 2;
-    try { showQueuedBody(ts); } finally { if (WD) WD[1] = wdWas; }
-  }
-  function showQueuedBody(ts) {
     if (PACE && paceBox) {
       const d = ts - paceT;
       if (paceT && d > 4 && d < 50) paceP = !paceP || d < paceP * 0.75 ? d : d < paceP * 1.5 ? paceP + (d - paceP) * 0.05 : paceP;
@@ -149,7 +420,6 @@ async function startGpu(M, canvas, report, onFrame) {
     } else RN_PACE.dropped++;
     recycle(q);
   }
-  if (!PRESENT_NOW) requestAnimationFrame(showQueued);
 
   // Remaster pack (web/remaster, tools/remaster/index.py): FNV-1a 64 of a DXT level 0 -> an upscaled PNG.
   // A texture keeps its original; while its contents match the index it is drawn with the PNG (own mip chain).
@@ -170,13 +440,13 @@ async function startGpu(M, canvas, report, onFrame) {
       ...(packBc ? ['remaster/index_bc.tsv'] : []),
       'remaster/index_glow.tsv'];   // last: tools/remaster/flare_glow.py, the clean round lamp glow wins over any upscale of the flares
     for (const u of lists) try {
-      const r = await fetch(u);
+      const r = await get(u);
       if (r.ok) for (const l of (await r.text()).split('\n')) { const f = l.split('\t'); if (f[1]) pack.set(f[0], f[1]); }
     } catch {}
     // web/remaster_off.tsv: keys the pack made worse (smeared text, melted photos, faded dials): drawn as shipped.
     let off = 0;
     try {
-      const r = await fetch('remaster_off.tsv');
+      const r = await get('remaster_off.tsv');
       if (r.ok) for (const l of (await r.text()).split('\n')) if (l && l[0] !== '#' && pack.delete(l.split('\t')[0])) off++;
     } catch {}
     if (pack.size) report(`gpu.js: remaster pack ${pack.size} textures (${off} off: remaster_off.tsv)`);
@@ -189,7 +459,7 @@ async function startGpu(M, canvas, report, onFrame) {
   let netN = 0;
   async function hdBlob(url) {
     if (netN < HD_NET) netN++; else await new Promise(r => netQ.push(r));   // a finished download hands its slot over
-    try { return await (await fetch(url)).blob(); }
+    try { return await (await get(url)).blob(); }
     finally { const next = netQ.shift(); if (next) next(); else netN--; }
   }
   async function loadHd(name) {
@@ -209,6 +479,7 @@ async function startGpu(M, canvas, report, onFrame) {
     // (~720 world textures x ~11 levels in the first 4 s of a race) dropped it to 22-30 ms frames, and resizing the
     // bitmap instead still cost 11 % of the page thread in createImageBitmap (build/bench/e_world_q, e_default_p, 2026-10-26).
     if (full !== base) full.close();
+    if (signal.aborted) { base.close(); signal.throwIfAborted(); }
     const t = performance.now();
     device.queue.copyExternalImageToTexture({ source: base }, { texture: tex, mipLevel: 0 }, [W, H]);
     base.close();
@@ -230,8 +501,8 @@ async function startGpu(M, canvas, report, onFrame) {
     if (netN < HD_NET) netN++; else await new Promise(r => netQ.push(r));
     let tex;
     try {
-      let r = await fetch(url + '.gz'), gz = r.ok;
-      if (!gz) r = await fetch(url);
+      let r = await get(url + '.gz'), gz = r.ok;
+      if (!gz) r = await get(url);
       // Streamed: each mip goes to writeTexture as soon as its bytes have arrived, so only one level (<= 1 MB) is held
       // at a time, not the whole gunzipped file (ArrayBuffers wait for a GC; the renderer's peak RSS was 1.6 GB at the title).
       const rd = (gz ? r.body.pipeThrough(new DecompressionStream('gzip')) : r.body).getReader();
@@ -248,10 +519,12 @@ async function startGpu(M, canvas, report, onFrame) {
       const h = await take(148), u = new Uint32Array(h.buffer, 0, 32);
       if (u[0] !== 0x20534444 || u[21] !== 0x30315844 || new Uint32Array(h.buffer, 128, 1)[0] !== 98) throw new Error('not a BC7 dds');
       const H = u[3], W = u[4], levels = u[7];
+      signal.throwIfAborted();
       tex = device.createTexture({ size: [W, H], mipLevelCount: levels, format: 'bc7-rgba-unorm',
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       for (let l = 0; l < levels; l++) {
         const bw = Math.ceil(Math.max(1, W >> l) / 4), bh = Math.ceil(Math.max(1, H >> l) / 4), d = await take(bw * bh * 16), t = performance.now();
+        signal.throwIfAborted();
         device.queue.writeTexture({ texture: tex, mipLevel: l }, d, { bytesPerRow: bw * 16, rowsPerImage: bh }, [bw * 4, bh * 4]);
         hdMs += performance.now() - t;
       }
@@ -269,11 +542,12 @@ async function startGpu(M, canvas, report, onFrame) {
     if (h === null) return;
     hd.set(name, null);
     loadHd(name).then(v => {
+      if (signal.aborted) return;
       const t = performance.now();
       hd.set(name, v); packed++;
       for (const x of res.values()) if (x.key && pack.get(x.key) === name) x.view = v.view;
       hdMs += performance.now() - t;
-    }, e => report(`gpu.js: remaster ${name}: ${e.message}`));
+    }, e => { if (!signal.aborted) report(`gpu.js: remaster ${name}: ${e.message}`); });
   }
 
   // Clear of a rectangle: a full-screen triangle under a scissor, writing the color, depth and
@@ -421,6 +695,20 @@ fn amp(a: vec3f, b: vec3f, c: vec3f, d: vec3f, e: vec3f, mn: ptr<function, f32>,
   //  e f g h
   //  i j k l
   //    n o
+  ${RN_LOW_TIER && !navigator.gpu.gpu_js ? `
+  // At native resolution pp has no fractional part. Only the f cross contributes.
+  // Keep the original weight and addition order, including the contrast factor.
+  if (all(u.scale == vec2f(1.0))) {
+    let p = vec2i(pos.xy);
+    let top = T(p + vec2i(0, -1)); let left = T(p + vec2i(-1, 0));
+    let center = T(p); let right = T(p + vec2i(1, 0)); let bottom = T(p + vec2i(0, 1));
+    var low: f32; var high: f32;
+    let weight = amp(top, left, center, right, bottom, &low, &high);
+    let scale = 1.0 / (1.0 / 32.0 + high - low);
+    let side = weight * scale;
+    let rgb = (top + left) * side + center * scale + right * side + bottom * side;
+    return vec4f(clamp(rgb / (2.0 * side + scale + side + side), vec3f(0.0), vec3f(1.0)), 1.0);
+  }` : ''}
   var pp = pos.xy * u.scale - 0.5;
   let fp = floor(pp); pp -= fp;
   let q = vec2i(fp);
@@ -454,7 +742,7 @@ fn amp(a: vec3f, b: vec3f, c: vec3f, d: vec3f, e: vec3f, mn: ptr<function, f32>,
   const casBgs = new WeakMap();
   // The canvas's size in device pixels (what the screen shows), kept by a ResizeObserver.
   let disp = null;
-  if (SHARP >= 0) new ResizeObserver(([e]) => {
+  if (SHARP >= 0 || RSCALE < 1) new ResizeObserver(([e]) => {
     const b = e.devicePixelContentBoxSize?.[0];
     disp = b ? [b.inlineSize, b.blockSize] : [Math.round(e.contentRect.width * devicePixelRatio), Math.round(e.contentRect.height * devicePixelRatio)];
   }).observe(canvas);
@@ -509,30 +797,50 @@ fn blur(uv: vec2f, d: vec2f) -> vec4f {
   // buffer or texture id mid-frame (GPU_BUFFER on a live id), and destroying it at once made WebGPU reject the whole
   // frame's command buffer ("used in submit while destroyed": 2 frames lost per race, build/bench/f_default_bc7).
   const doomed = [], doom = x => { if (x) doomed.push(x); };
-  let bloomA = null, bloomB = null;
+  let bloomA = null, bloomB = null, bloomAView = null, bloomBView = null, bloomATarget = null, bloomBTarget = null;
+  let bloomBgH = null, bloomBgV = null, bloomBgAdd = new Map(), bloomBrightBgs = new WeakMap();
   function bloom(enc, rt) {
+    const bp = getBloomPipes();
     const bw = Math.max(1, rt.w >> 2), bh = Math.max(1, rt.h >> 2);
     if (!bloomA || bloomA.width !== bw || bloomA.height !== bh) {
       doom(bloomA); doom(bloomB);
       const mk = () => device.createTexture({ size: [bw, bh], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
       bloomA = mk(); bloomB = mk();
+      bloomAView = bloomA.createView(); bloomBView = bloomB.createView();
+      bloomATarget = { view: bloomAView, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' };
+      bloomBTarget = { view: bloomBView, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' };
+      bloomBgH = device.createBindGroup({ layout: bp.blurH.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: bloomAView }, { binding: 1, resource: fxaaSamp }] });
+      bloomBgV = device.createBindGroup({ layout: bp.blurV.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: bloomBView }, { binding: 1, resource: fxaaSamp }] });
+      bloomBgAdd.clear();
     }
-    const step = (pipe, from, att, lab) => {
+    const step = (pipe, bg, att, lab) => {
       const p = enc.beginRenderPass({ timestampWrites: tsw(lab), colorAttachments: [att] });
       p.setPipeline(pipe);
-      p.setBindGroup(0, device.createBindGroup({ layout: pipe.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: from.createView() }, { binding: 1, resource: fxaaSamp }] }));
+      p.setBindGroup(0, bg);
       p.draw(3);
       p.end();
     };
-    const to = t => ({ view: t.createView(), loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' });
-    const bp = getBloomPipes();
-    step(bp.bright, rt.tex, to(bloomA), 'bloom bright');
-    step(bp.blurH, bloomA, to(bloomB), 'bloom blur');
-    step(bp.blurV, bloomB, to(bloomA), 'bloom blur');
+    let brightBg = bloomBrightBgs.get(rt.view);
+    if (!brightBg) {
+      brightBg = device.createBindGroup({ layout: bp.bright.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: rt.view }, { binding: 1, resource: fxaaSamp }] });
+      bloomBrightBgs.set(rt.view, brightBg);
+    }
+    step(bp.bright, brightBg, bloomATarget, 'bloom bright');
+    step(bp.blurH, bloomBgH, bloomBTarget, 'bloom blur');
+    step(bp.blurV, bloomBgV, bloomATarget, 'bloom blur');
     const sc = rt.msView ? rt.sc : 1;
-    if (!bp.add.has(sc)) bp.add.set(sc, bloomPipe('add', sc));
-    step(bp.add.get(sc), bloomA, colorAtt(rt), 'bloom add');
+    let addPipe = bp.add.get(sc);
+    if (!addPipe) { addPipe = bloomPipe('add', sc); bp.add.set(sc, addPipe); }
+    let addBg = bloomBgAdd.get(sc);
+    if (!addBg) {
+      addBg = device.createBindGroup({ layout: addPipe.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: bloomAView }, { binding: 1, resource: fxaaSamp }] });
+      bloomBgAdd.set(sc, addBg);
+    }
+    step(addPipe, addBg, colorAtt(rt), 'bloom add');
   }
 
   // BRIDGE: PS2 speed blur with the scene's real depth, not in the PC game. Source: SLUS_208.11 0x113fc8 (read in the corpus C and the
@@ -645,7 +953,7 @@ struct U { rect: vec4f, par: vec4f, zz: vec4f, tint: vec4f };
     : { view: rt.view, loadOp: 'load', storeOp: 'store' };
   const IN_CL = [];      // commands that open, close or clear passes
   for (const op of [GPU_TARGET, GPU_CLEAR, GPU_DRAW, GPU_FXAA, GPU_PRESENT]) IN_CL[op] = true;
-  const cl = [];
+  const cl = [], resourceCommands = [];
   const clearPipes = new Map();
   function clearPipe(hasColor, hasDepth, flags, sc) {
     const key = `${hasColor}${hasDepth}${flags}${sc}`;
@@ -893,6 +1201,7 @@ struct U { rect: vec4f, par: vec4f, zz: vec4f, tint: vec4f };
       const to = a + D_TEX + D_TEXN * k;
       const tid = w[to + T_ID];
       const img = tid ? res.get(tid) : null, cube = (w[to + T_TT] & T_CUBE) !== 0;
+      noteUse(img);
       const smp = samplerFrom(w, to), v2 = (!cube && img?.view) || dummyView, vc = (cube && img?.cube) || dummyCubeView;
       entries.push({ binding: 2 * k, resource: smp }, { binding: 2 * k + 1, resource: v2 }, { binding: 16 + k, resource: vc });
       const sId = oid(smp), v2Id = oid(v2), vcId = oid(vc);
@@ -996,7 +1305,7 @@ fn mulfloor(c: f32, w: f32) -> f32 {
   const skinNear = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
   const skinTmp = new Map();     // size -> [ping, pong]
   const argb = c => [(c >>> 16) & 255, (c >>> 8) & 255, c & 255, c >>> 24];
-  function skin(w, a) {
+  function skin(w, a, sourceOf = id => res.get(id)) {
     const id = w[a], t = res.get(id);     // id read now: w is the frame list, reused by the time a check reports
     if (!t || SKIN_MODE === '0') return;
     const check = SKIN_MODE === 'check', S = check ? t.w : Math.min(2048, 4 * t.w);
@@ -1024,8 +1333,9 @@ fn mulfloor(c: f32, w: f32) -> f32 {
       clearValue: { r: fill[0] / 255, g: fill[1] / 255, b: fill[2] / 255, a: fill[3] / 255 } }] }).end();
     let src = A, dst = B, o = a + 3;
     for (let i = 0; i < n; i++, o += 7) {
-      const l = res.get(w[o]), m = res.get(w[o + 1]);
-      if (!l || !m) return;
+      const l = sourceOf(w[o]), m = sourceOf(w[o + 1]);
+      if (!l?.own || !m?.own) return;
+      noteUse(l); noteUse(m);
       step(dst, bind(src, l, m, uni(0, w[o + 2], [w[o + 3], w[o + 4], w[o + 5], w[o + 6]], [])));
       [src, dst] = [dst, src];
     }
@@ -1036,6 +1346,7 @@ fn mulfloor(c: f32, w: f32) -> f32 {
         e.copyTextureToBuffer({ texture: x }, { buffer: b, bytesPerRow: S * 4 }, [S, S]); return b; });
       device.queue.submit([e.finish()]);
       Promise.all(bufs.map(b => b.mapAsync(GPUMapMode.READ))).then(() => {
+        if (signal.aborted) return;
         const [x, y] = bufs.map(b => new Uint8Array(b.getMappedRange()));
         let diff = 0, max = 0, first = '';
         for (let k = 0; k < x.length; k += 4) {
@@ -1044,7 +1355,7 @@ fn mulfloor(c: f32, w: f32) -> f32 {
           if (dk) diff++; max = Math.max(max, dk);
         }
         report(`gpu.js: skinhd check id ${id} ${S}x${S} layers ${n} markers ${nm}: ${diff} texels differ, max ${max}${first}`);
-      });
+      }).catch(e => { if (!signal.aborted) report('gpu.js: skinhd check failed: ' + e.message); });
       return;
     }
     if (!t.skin || t.skin.width !== S) {
@@ -1056,6 +1367,7 @@ fn mulfloor(c: f32, w: f32) -> f32 {
     skinMips(e, t.skin);
     device.queue.submit([e.finish()]);
     t.view = t.skin.createView();
+    t.skinVersion = (t.skinVersion || 0) + 1;
   }
   function skinMips(e, tex) {
     const mp = getMipPipe();
@@ -1076,19 +1388,21 @@ fn mulfloor(c: f32, w: f32) -> f32 {
   function livery(id, car, n) {
     const t = res.get(id), url = `remaster/liv/${LIV_CARS[car]}/${n}.webp`;
     if (!t || !t.skin) return;
-    const skinTex = t.skin;
+    const skinTex = t.skin, version = t.skinVersion;
     // The first livery decides whether the art dir exists at all; when it does not, later calls reuse the resolved gate and never fetch.
-    if (!livCache.has(url)) livCache.set(url, (livGate ??= fetch(url).then(r => r.ok, () => false))
-      .then(ok => ok ? fetch(url) : null)
+    if (!livCache.has(url)) livCache.set(url, (livGate ??= get(url).then(r => r.ok, () => false))
+      .then(ok => ok ? get(url) : null)
       .then(r => r && r.ok ? r.blob() : null)
       .then(b => b && createImageBitmap(b, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })).then(img => {
+        if (signal.aborted) { img?.close(); return null; }
         if (!img) return null;                // no sticker art for this car yet
         const a = device.createTexture({ size: [img.width, img.height], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
         device.queue.copyExternalImageToTexture({ source: img }, { texture: a }, [img.width, img.height]);
+        img.close();
         return a;
       }));
     livCache.get(url).then(a => {
-      if (!a || t.skin !== skinTex) return;
+      if (signal.aborted || !a || res.get(id) !== t || t.skinVersion !== version) return;
       livPipe ??= device.createRenderPipeline({ layout: 'auto', vertex: { module: getMipMod(), entryPoint: 'vs' }, fragment: { module: device.createShaderModule({ code: `
 @group(0) @binding(0) var art: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
@@ -1103,7 +1417,7 @@ fn mulfloor(c: f32, w: f32) -> f32 {
       p.draw(3); p.end();
       skinMips(e, skinTex);
       device.queue.submit([e.finish()]);
-    }).catch(err => report('gpu.js: livery ' + err.message));
+    }).catch(err => { if (!signal.aborted) report('gpu.js: livery ' + err.message); });
   }
 
   const gpuDone = [], TS_MAX = 256;
@@ -1133,16 +1447,171 @@ fn mulfloor(c: f32, w: f32) -> f32 {
     }
     return `, gpu ts p50 ${q(0.5)} p90 ${q(0.9)} max ${q(1)} ms` + prof;
   };
+  function makeTexture(w, a) {
+    // word 4 (host dxt_native): 0 RGBA8, 1/2/3 = BC1/2/3 with the raw blocks sent by GPU_TEXDATA.
+    // RN_MIPSKIP: words 5..7 are the guest's full w/h/levels, word 8 = level 0 skipped (GPU size is already half, one level less).
+    const fmt = w[a + 4], tw = w[a + 1], th = w[a + 2], tl = w[a + 3];
+    const bcf = S3 ? [null, 'bc1-rgba-unorm', 'bc2-rgba-unorm', 'bc3-rgba-unorm'][fmt] : null;
+    const tex = device.createTexture({ size: [tw, th], mipLevelCount: tl, format: bcf || 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | (SKIN_MODE === 'check' ? GPUTextureUsage.COPY_SRC : 0) });
+    const own = tex.createView();
+    const ow = w[a + 5] ?? tw, oh = w[a + 6] ?? th, ol = w[a + 7] ?? tl, skip = !!w[a + 8];
+    return { tex, own, view: own, w: tw, h: th, depth: false, bc: bcf ? (fmt === 1 ? 8 : 16) : 0, fmt, levels: tl,
+      skip, uploads: 0, hasBase: false, texBytes: gpuTexBytes(tw, th, tl, fmt), baseBytes: gpuTexBytes(ow, oh, ol, fmt) };
+  }
+  function uploadTexture(t, w, a, u8) {
+    // queue.writeTexture runs before this frame's commands: a texture changed after a draw of the
+    // same frame that used it would show its new texels in that draw (not seen yet).
+    const tw = w[a + 2], th = w[a + 3], lv = w[a + 1];
+    t.uploads++;
+    if (lv === 0) t.hasBase = true;
+    if (t.bc) {   // raw blocks; a level under 4 px is one block row/column and its physical size is 4
+      const bw = (tw + 3) >> 2, bh = (th + 3) >> 2;
+      device.queue.writeTexture({ texture: t.tex, mipLevel: lv }, u8.subarray(4 * (a + 4), 4 * (a + 4) + bw * bh * t.bc),
+        { bytesPerRow: bw * t.bc }, [bw * 4, bh * 4]);
+      return bw * bh * t.bc >> 10;
+    } else {
+      device.queue.writeTexture({ texture: t.tex, mipLevel: lv }, u8.subarray(4 * (a + 4), 4 * (a + 4 + tw * th)),
+        { bytesPerRow: 4 * tw }, [tw, th]);
+      return tw * th >> 8;
+    }
+  }
+  function applyResource(op, w, a, u8, stats) {
+    if (op === GPU_TARGET) {
+      const origW = w[a + 1], origH = w[a + 2];
+      const scaled = isScreenTarget(origW, origH);
+      const tw = scaled ? rscaleDim(origW) : origW, th = scaled ? rscaleDim(origH) : origH;
+      const sx = tw / origW, sy = th / origH;
+      const depth = w[a + 3] === 1;
+      const sc = msFor(origW, origH);
+      const tex = device.createTexture({ size: [tw, th], format: depth ? 'depth24plus-stencil8' : 'rgba8unorm',
+        sampleCount: depth ? sc : 1,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | (depth ? (sc === 1 ? GPUTextureUsage.TEXTURE_BINDING : 0) : GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING) });
+      const ms = !depth && sc > 1 ? device.createTexture({ size: [tw, th], format: 'rgba8unorm', sampleCount: sc,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
+      const old = res.get(w[a]);
+      doom(old?.tex); doom(old?.ms);
+      res.set(w[a], { tex, view: tex.createView(), w: tw, h: th, origW, origH, sx, sy, depth, sc, ms, msView: ms?.createView() });
+      stats.targets++;
+    } else if (op === GPU_SHADER) {
+      const kind = w[a + 1], ntok = w[a + 2], nbytes = w[a + 3];
+      const text = new TextDecoder().decode(u8.slice(4 * (a + 21 + ntok), 4 * (a + 21 + ntok) + nbytes));
+      const module = device.createShaderModule({ code: text });
+      const id = w[a];
+      module.getCompilationInfo().then(info => {
+        if (signal.aborted) return;
+        for (const m of info.messages) if (m.type === 'error') report(`gpu.js: shader ${id}: ${m.message} (line ${m.lineNum})`);
+      }).catch(() => {});
+      const sh = { kind, module, code: hasBgraVtx ? null : text, inputs: Array.from(w.subarray(a + 4, a + 20)), texMask: w[a + 20] };
+      shaders.set(id, sh);
+      stats.shaders++;
+      if (WARM) { sh.h = hash53(text); warmShader.set(sh.h, id); warmTry(); }
+    } else if (op === GPU_DECL) {
+      const els = [];
+      for (let k = 0; k < w[a + 1]; k++) {
+        const x = w[a + 2 + 2 * k], y = w[a + 3 + 2 * k];
+        els.push({ stream: x & 0xffff, offset: x >>> 16, type: y & 255, usage: (y >>> 16) & 255, index: y >>> 24 });
+      }
+      decls.set(w[a], els);
+      if (WARM) { els.sig = Array.from(w.subarray(a + 1, a + 2 + 2 * w[a + 1])).join(','); warmDecl.set(els.sig, w[a]); warmTry(); }
+    } else if (op === GPU_TEXTURE) {
+      const old = res.get(w[a]);
+      doom(old?.tex); doom(old?.skin);
+      dropTexBytes(old);
+      const t = makeTexture(w, a);
+      res.set(w[a], t);
+      mipStats.live += t.texBytes; mipStats.base += t.baseBytes;
+      mipStats.created += t.texBytes; mipStats.createdBase += t.baseBytes;
+      if (t.skip) mipStats.skipped++; else mipStats.kept++;
+    } else if (op === GPU_CUBE) {
+      // One texture, six layers: each face target draws into its layer, the stage samples the cube view.
+      const e = w[a + 1], f0 = w[a + 2];
+      const tex = device.createTexture({ size: [e, e, 6], format: 'rgba8unorm',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
+      for (let k = 0; k < 6; k++) {
+        doom(res.get(f0 + k)?.tex);
+        res.set(f0 + k, { tex, view: tex.createView({ dimension: '2d', baseArrayLayer: k, arrayLayerCount: 1 }), w: e, h: e, origW: e, origH: e, sx: 1, sy: 1, depth: false });
+      }
+      res.set(w[a], { tex, cube: tex.createView({ dimension: 'cube' }), w: e, h: e, origW: e, origH: e, sx: 1, sy: 1, depth: false });
+      stats.targets++;
+    } else if (op === GPU_TEXKEY) {
+      const t = res.get(w[a]);
+      if (t && pack.size) { t.id = w[a]; t.key = (w[a + 2] >>> 0).toString(16).padStart(8, '0') + (w[a + 1] >>> 0).toString(16).padStart(8, '0'); useHd(t, t.key); }
+    } else if (op === GPU_TEXDATA) {
+      const t = res.get(w[a]);
+      if (t) stats.texKb += uploadTexture(t, w, a, u8);
+    } else if (op === GPU_BUFFER) {
+      doom(gbufs.get(w[a]));
+      gbufs.set(w[a], device.createBuffer({ size: Math.max(4, w[a + 1]), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST }));
+    } else if (op === GPU_BUFDATA) {
+      device.queue.writeBuffer(gbufs.get(w[a]), w[a + 1], u8, 4 * (a + 3), w[a + 2]);
+    } else if (op === GPU_SKIN) {
+      skin(w, a);
+    } else if (op === GPU_LIVERY) {
+      livery(w[a], w[a + 1], w[a + 2]);
+    } else if (op === GPU_FREE) {
+      const id = w[a];
+      if (w[a + 1] === GPU_BUFFER) {
+        doom(gbufs.get(id));
+        gbufs.delete(id);
+      } else {
+        const t = res.get(id);
+        doom(t?.tex); doom(t?.skin);
+        dropTexBytes(t);
+        res.delete(id);
+      }
+    }
+  }
+
+  function restore() {
+    const stats = { targets: 0, shaders: 0, texKb: 0 };
+    const replay = w => applyResource(w[0] & 255, w, 1, new Uint8Array(w.buffer, w.byteOffset, w.byteLength), stats);
+    for (const w of snapshot.shaders.values()) replay(w);
+    for (const w of snapshot.decls.values()) replay(w);
+    for (const [id, { def, bytes }] of snapshot.buffers) {
+      replay(def);
+      device.queue.writeBuffer(gbufs.get(id), 0, bytes);
+    }
+    // Cube definitions also create six face ids. Replay definitions in mailbox order so a later
+    // definition that reused a face id still wins.
+    for (const { def, mips, key } of snapshot.images.values()) {
+      replay(def);
+      if (mips) for (const w of mips.values()) replay(w);
+      if (key) replay(key);
+    }
+    // A skin can outlive its layer textures. Rebuild missing/changed inputs from the exact
+    // level-zero bytes it sampled, then release those temporary textures after submitting.
+    const temporary = new Map();
+    if (SKIN_MODE !== 'check') for (const { skin: recipe, livery, sources } of snapshot.images.values()) {
+      if (!recipe) continue;
+      skin(recipe, 1, id => {
+        const input = sources.get(id);
+        if (!input) return null;
+        const current = snapshot.images.get(id);
+        if (current?.def === input.def && current.mips.get(0) === input.mip) return res.get(id);
+        const key = input.mip || input.def;
+        if (!temporary.has(key)) {
+          const t = makeTexture(input.def, 1);
+          if (input.mip) uploadTexture(t, input.mip, 1, new Uint8Array(input.mip.buffer, input.mip.byteOffset, input.mip.byteLength));
+          temporary.set(key, t);
+        }
+        return temporary.get(key);
+      });
+      if (livery) replay(livery);
+    }
+    for (const { tex } of temporary.values()) tex.destroy();
+    for (const x of doomed.splice(0)) x.destroy();
+  }
+
   // ?gpuprof=1: the JS time to encode and submit one command list (the page's CPU side of a frame)
   const encMs = [];
-  function run(ptr, len) {
-    if (!PROF) return runList(ptr, len);
-    const t = performance.now(), r = runList(ptr, len);
+  function run(w) {
+    if (!PROF) return runList(w);
+    const t = performance.now(), r = runList(w);
     encMs.push(performance.now() - t);
     return r;
   }
-  function runList(ptr, len) {
-    const w = H().subarray(ptr >> 2, (ptr >> 2) + len);
+  function runList(w) {
     const f32 = new Float32Array(w.buffer, w.byteOffset, w.length);
     const u8 = new Uint8Array(w.buffer, w.byteOffset, w.length * 4);
     const enc = device.createCommandEncoder();
@@ -1152,10 +1621,11 @@ fn mulfloor(c: f32, w: f32) -> f32 {
     // It also lists the commands that open, close or clear targets (cl): a pass looks ahead in it to know if
     // its attachments are read again in this frame.
     let vneed = 0, ineed = 0, uneed = 0;
-    cl.length = 0;
+    cl.length = resourceCommands.length = 0;
     for (let i = 0; i < w.length;) {
       const op = w[i] & 0xff, n = w[i] >>> 8, a = i + 1;
       if (IN_CL[op]) cl.push(i);
+      if (RESOURCE_OP[op]) resourceCommands.push(i);
       i += 1 + n;
       if (op === GPU_DRAW && !w[a + D_RVB]) {
         vneed += ((w[a + D_NVERT] * w[a + D_STRIDE] + 3) & ~3) + w[a + D_STRIDE];   // + start on a whole vertex
@@ -1196,7 +1666,7 @@ fn mulfloor(c: f32, w: f32) -> f32 {
         const a = cl[k] + 1, op = w[a - 1] & 0xff;
         if (op === GPU_TARGET) { if (w[a] === id) return false; }
         else if (op === GPU_DRAW) { if (w[a + (asp ? D_DS : D_RT)] === id) return true; }
-        else if (op === GPU_FXAA) { if (window.MaxChar?.enabled || (asp && RN_PS.on && res.get(id)?.w >= 1000)) return true; }   // psblur reads the scene depth
+        else if (op === GPU_FXAA) { if (window.MaxChar?.enabled || (asp && RN_PS.on && (res.get(id)?.origW ?? res.get(id)?.w) >= 1000)) return true; }   // psblur reads the scene depth
         else if (op === GPU_CLEAR && w[a + (asp ? 1 : 0)] === id) return !(fullClear(a) & (1 << asp));
       }
       return true;     // the next frame may read it
@@ -1205,7 +1675,7 @@ fn mulfloor(c: f32, w: f32) -> f32 {
     const fullClear = a => {
       const rt = w[a] ? res.get(w[a]) : null, ds = w[a + 1] ? res.get(w[a + 1]) : null;
       const mask = (rt ? w[a + 2] & 1 : 0) | (ds ? w[a + 2] & 6 : 0);
-      const all = t => w[a + 6] <= 0 && w[a + 7] <= 0 && w[a + 8] >= t.w && w[a + 9] >= t.h;
+      const all = t => w[a + 6] <= 0 && w[a + 7] <= 0 && w[a + 8] >= (t.origW ?? t.w) && w[a + 9] >= (t.origH ?? t.h);
       return mask && (!(mask & 1) || all(rt)) && (!(mask & 6) || all(ds)) ? mask : 0;
     };
     // Pass on rid/did whose last command is cl[k - 1]: storeOp 'discard' where nothing reads the attachment again
@@ -1237,20 +1707,12 @@ fn mulfloor(c: f32, w: f32) -> f32 {
       const op = w[i] & 0xff, n = w[i] >>> 8, a = i + 1;
       if (IN_CL[op]) ci++;
       i += 1 + n;
-      if (op === GPU_TARGET) {
-        if (PROF) profSeq.push('T');
-        endPass();
-        const depth = w[a + 3] === 1;
-        const sc = msFor(w[a + 1], w[a + 2]);
-        const tex = device.createTexture({ size: [w[a + 1], w[a + 2]], format: depth ? 'depth24plus-stencil8' : 'rgba8unorm',
-          sampleCount: depth ? sc : 1,
-          usage: GPUTextureUsage.RENDER_ATTACHMENT | (depth ? (sc === 1 ? GPUTextureUsage.TEXTURE_BINDING : 0) : GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING) });
-        const ms = !depth && sc > 1 ? device.createTexture({ size: [w[a + 1], w[a + 2]], format: 'rgba8unorm', sampleCount: sc,
-          usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
-        const old = res.get(w[a]);
-        doom(old?.tex); doom(old?.ms);
-        res.set(w[a], { tex, view: tex.createView(), w: w[a + 1], h: w[a + 2], depth, sc, ms, msView: ms?.createView() });
-        stats.targets++;
+      if (RESOURCE_OP[op]) {
+        if (op === GPU_TARGET) {
+          if (PROF) profSeq.push('T');
+          endPass();
+        }
+        applyResource(op, w, a, u8, stats);
       } else if (op === GPU_CLEAR) {
         if (PROF) { const t = res.get(w[a]) || res.get(w[a + 1]); profSeq.push(`c${fullClear(a) ? 'F' : 'p'}${w[a + 2] & 7}${t ? t.w : 0}`); }
         endPass();
@@ -1272,70 +1734,21 @@ fn mulfloor(c: f32, w: f32) -> f32 {
         p.setPipeline(clearPipe(!!rt, !!ds, flags, (rt || ds)?.sc || 1));
         p.setBindGroup(0, clearBind, [off]);
         p.setStencilReference(w[a + 5] & 0xff);
-        p.setScissorRect(w[a + 6], w[a + 7], w[a + 8] - w[a + 6], w[a + 9] - w[a + 7]);
-        p.draw(3);
+        const ct = rt || ds, csx = ct?.sx ?? 1, csy = ct?.sy ?? 1;
+        const cx0 = csx === 1 ? w[a + 6] : Math.max(0, Math.min(ct.w, Math.floor(w[a + 6] * csx)));
+        const cy0 = csy === 1 ? w[a + 7] : Math.max(0, Math.min(ct.h, Math.floor(w[a + 7] * csy)));
+        const cx1 = csx === 1 ? w[a + 8] : Math.max(cx0, Math.min(ct.w, Math.ceil(w[a + 8] * csx)));
+        const cy1 = csy === 1 ? w[a + 9] : Math.max(cy0, Math.min(ct.h, Math.ceil(w[a + 9] * csy)));
+        if (cx1 > cx0 && cy1 > cy0) {
+          p.setScissorRect(cx0, cy0, cx1 - cx0, cy1 - cy0);
+          p.draw(3);
+        }
         p.end();
         stats.clears++;
-      } else if (op === GPU_SHADER) {
-        const kind = w[a + 1], ntok = w[a + 2], nbytes = w[a + 3];
-        const text = new TextDecoder().decode(u8.slice(4 * (a + 21 + ntok), 4 * (a + 21 + ntok) + nbytes));
-        const module = device.createShaderModule({ code: text });
-        const id = w[a];
-        module.getCompilationInfo().then(info => {
-          for (const m of info.messages) if (m.type === 'error') report(`gpu.js: shader ${id}: ${m.message} (line ${m.lineNum})`);
-        });
-        const sh = { kind, module, code: hasBgraVtx ? null : text, inputs: Array.from(w.subarray(a + 4, a + 20)), texMask: w[a + 20] };
-        shaders.set(id, sh);
-        stats.shaders++;
-        if (WARM) { sh.h = hash53(text); warmShader.set(sh.h, id); warmTry(); }
-      } else if (op === GPU_DECL) {
-        const els = [];
-        for (let k = 0; k < w[a + 1]; k++) {
-          const x = w[a + 2 + 2 * k], y = w[a + 3 + 2 * k];
-          els.push({ stream: x & 0xffff, offset: x >>> 16, type: y & 255, usage: (y >>> 16) & 255, index: y >>> 24 });
-        }
-        decls.set(w[a], els);
-        if (WARM) { els.sig = Array.from(w.subarray(a + 1, a + 2 + 2 * w[a + 1])).join(','); warmDecl.set(els.sig, w[a]); warmTry(); }
-      } else if (op === GPU_TEXTURE) {
-        doom(res.get(w[a])?.tex);
-        // word 4 (host dxt_native): 0 RGBA8, 1/2/3 = BC1/2/3 with the raw blocks sent by GPU_TEXDATA
-        const bcf = S3 ? [null, 'bc1-rgba-unorm', 'bc2-rgba-unorm', 'bc3-rgba-unorm'][w[a + 4]] : null;
-        const tex = device.createTexture({ size: [w[a + 1], w[a + 2]], mipLevelCount: w[a + 3], format: bcf || 'rgba8unorm',
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
-        const own = tex.createView();
-        res.set(w[a], { tex, own, view: own, w: w[a + 1], h: w[a + 2], depth: false, bc: bcf ? (w[a + 4] === 1 ? 8 : 16) : 0 });
-      } else if (op === GPU_CUBE) {
-        // One texture, six layers: each face target draws into its layer, the stage samples the cube view.
-        const e = w[a + 1], f0 = w[a + 2];
-        const tex = device.createTexture({ size: [e, e, 6], format: 'rgba8unorm',
-          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
-        for (let k = 0; k < 6; k++) {
-          doom(res.get(f0 + k)?.tex);
-          res.set(f0 + k, { tex, view: tex.createView({ dimension: '2d', baseArrayLayer: k, arrayLayerCount: 1 }), w: e, h: e, depth: false });
-        }
-        res.set(w[a], { tex, cube: tex.createView({ dimension: 'cube' }), w: e, h: e, depth: false });
-        stats.targets++;
-      } else if (op === GPU_TEXKEY) {
-        const t = res.get(w[a]);
-        if (t && pack.size) { t.id = w[a]; t.key = (w[a + 2] >>> 0).toString(16).padStart(8, '0') + (w[a + 1] >>> 0).toString(16).padStart(8, '0'); useHd(t, t.key); }
-      } else if (op === GPU_TEXDATA) {
-        // queue.writeTexture runs before this frame's commands: a texture changed after a draw of the
-        // same frame that used it would show its new texels in that draw (not seen yet).
-        const t = res.get(w[a]), tw = w[a + 2], th = w[a + 3];
-        if (t.bc) {   // raw blocks; a level under 4 px is one block row/column and its physical size is 4
-          const bw = (tw + 3) >> 2, bh = (th + 3) >> 2;
-          device.queue.writeTexture({ texture: t.tex, mipLevel: w[a + 1] }, u8.subarray(4 * (a + 4), 4 * (a + 4) + bw * bh * t.bc),
-            { bytesPerRow: bw * t.bc }, [bw * 4, bh * 4]);
-          stats.texKb += bw * bh * t.bc >> 10;
-        } else {
-          device.queue.writeTexture({ texture: t.tex, mipLevel: w[a + 1] }, u8.subarray(4 * (a + 4), 4 * (a + 4 + tw * th)),
-            { bytesPerRow: 4 * tw }, [tw, th]);
-          stats.texKb += tw * th >> 8;
-        }
       } else if (op === GPU_DRAW) {
         const rtId = w[a + D_RT], dsId = w[a + D_DS];
         const rt = res.get(rtId), ds = dsId ? res.get(dsId) : null;
-        if (ds && w[a + D_ZEN] && (ds.w >= 1000 || window.MaxChar?.enabled) && rt?.w === ds.w) { sceneDs = dsId; sceneRt = rtId; }
+        if (ds && w[a + D_ZEN] && ((ds.origW ?? ds.w) >= 1000 || window.MaxChar?.enabled) && rt?.w === ds.w) { sceneDs = dsId; sceneRt = rtId; }
         if (rtId !== passRt || dsId !== passDs) {
           const fold = pend && (!(pend.mask & 1) || pend.rt === rtId) && (!(pend.mask & 6) || pend.ds === dsId);
           endPass(fold);
@@ -1353,7 +1766,8 @@ fn mulfloor(c: f32, w: f32) -> f32 {
         const nv4 = 4 * nvc, np4 = 4 * npc, psrc = src + nv4;
         if (np4) udf.set(f32.subarray(psrc, psrc + np4), ub);
         if (npc < 8) udf.fill(0, ub + np4, ub + 32);
-        udf[ub + 32] = 1 / w[a + D_VP + 2]; udf[ub + 33] = 1 / w[a + D_VP + 3];
+        const rtsx = rt.sx ?? 1, rtsy = rt.sy ?? 1;
+        udf[ub + 32] = 1 / (w[a + D_VP + 2] * rtsx); udf[ub + 33] = 1 / (w[a + D_VP + 3] * rtsy);
         const fc = w[a + D_FOGC];
         udf[ub + 36] = ((fc >>> 16) & 255) / 255; udf[ub + 37] = ((fc >>> 8) & 255) / 255; udf[ub + 38] = (fc & 255) / 255;
         udw[ub + 40] = w[a + D_AFUNC]; udw[ub + 41] = w[a + D_FOG]; udw[ub + 42] = 0;   // af.z must stay 0 (sm1.c d3d_inf)
@@ -1367,8 +1781,16 @@ fn mulfloor(c: f32, w: f32) -> f32 {
           vdata.set(u8.subarray(vsrc, vsrc + vbytes), voff);
           if (ni) idata.set(w.subarray(src + nv4 + np4 + ((vbytes + 3) >> 2), src + nv4 + np4 + ((vbytes + 3) >> 2) + ni), ioff / 4);
         }
-        const sc0 = w[a + D_SC], sc1 = w[a + D_SC + 1], sc2 = Math.min(w[a + D_SC + 2], rt.w), sc3 = Math.min(w[a + D_SC + 3], rt.h);
-        if (sc2 > sc0 && sc3 > sc1) {
+        const sc0 = rtsx === 1 ? w[a + D_SC] : Math.max(0, Math.min(rt.w, Math.floor(w[a + D_SC] * rtsx)));
+        const sc1 = rtsy === 1 ? w[a + D_SC + 1] : Math.max(0, Math.min(rt.h, Math.floor(w[a + D_SC + 1] * rtsy)));
+        const sc2 = rtsx === 1 ? Math.min(w[a + D_SC + 2], rt.w) : Math.max(sc0, Math.min(rt.w, Math.ceil(w[a + D_SC + 2] * rtsx)));
+        const sc3 = rtsy === 1 ? Math.min(w[a + D_SC + 3], rt.h) : Math.max(sc1, Math.min(rt.h, Math.ceil(w[a + D_SC + 3] * rtsy)));
+        const vp0 = rtsx === 1 ? w[a + D_VP] : Math.max(0, Math.min(rt.w, w[a + D_VP] * rtsx));
+        const vp1 = rtsy === 1 ? w[a + D_VP + 1] : Math.max(0, Math.min(rt.h, w[a + D_VP + 1] * rtsy));
+        const vp2 = rtsx === 1 ? w[a + D_VP + 2] : Math.max(0, Math.min(rt.w - vp0, w[a + D_VP + 2] * rtsx));
+        const vp3 = rtsy === 1 ? w[a + D_VP + 3] : Math.max(0, Math.min(rt.h - vp1, w[a + D_VP + 3] * rtsy));
+        // An empty viewport draws nothing (WebGPU refuses it, and keeping the previous one would paint in the wrong place).
+        if (sc2 > sc0 && sc3 > sc1 && vp2 > 0 && vp3 > 0) {
           if (pass !== stPass) {
             stPass = pass; stPipe = stBg1 = stVb = stIb = undefined;
             stVp0 = stSc0 = stBf = stVo = -1; stIf = '';
@@ -1395,7 +1817,7 @@ fn mulfloor(c: f32, w: f32) -> f32 {
           }
           if (bg === undefined) bg = makeTexBindGroup(mask, w, a);
           if (bg !== stBg1) { pass.setBindGroup(1, bg); stBg1 = bg; }
-          const vp0 = w[a + D_VP], vp1 = w[a + D_VP + 1], vp2 = w[a + D_VP + 2], vp3 = w[a + D_VP + 3], vp4 = w[a + D_VP + 4], vp5 = w[a + D_VP + 5];
+          const vp4 = w[a + D_VP + 4], vp5 = w[a + D_VP + 5];
           if (vp0 !== stVp0 || vp1 !== stVp1 || vp2 !== stVp2 || vp3 !== stVp3 || vp4 !== stVp4 || vp5 !== stVp5) {
             pass.setViewport(vp0, vp1, vp2, vp3, f32[a + D_VP + 4], f32[a + D_VP + 5]);
             stVp0 = vp0; stVp1 = vp1; stVp2 = vp2; stVp3 = vp3; stVp4 = vp4; stVp5 = vp5;
@@ -1469,32 +1891,27 @@ fn mulfloor(c: f32, w: f32) -> f32 {
           p.draw(3);
           p.end();
         }
-      } else if (op === GPU_BUFFER) {
-        doom(gbufs.get(w[a]));
-        gbufs.set(w[a], device.createBuffer({ size: Math.max(4, w[a + 1]), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST }));
-      } else if (op === GPU_BUFDATA) {
-        device.queue.writeBuffer(gbufs.get(w[a]), w[a + 1], u8, 4 * (a + 3), w[a + 2]);
-      } else if (op === GPU_SKIN) {
-        skin(w, a);
-      } else if (op === GPU_LIVERY) {
-        livery(w[a], w[a + 1], w[a + 2]);
       } else if (op === GPU_PRESENT) {
         endPass();
         if (n > 3) paceBox = w[a + 3];
         const t = res.get(w[a]), size = `${w[a + 1]}x${w[a + 2]}`;
-        // The game's cursor moves in back-buffer pixels (web/input.js), whatever the canvas size.
+        // The game's cursor moves in back-buffer pixels (web/input.js), whatever the canvas or internal render size.
         canvas.gameW = w[a + 1]; canvas.gameH = w[a + 2];
-        const [cw, ch] = SHARP >= 0 && disp ? disp : [w[a + 1], w[a + 2]], csize = `${size} ${cw}x${ch}`;
+        const useCas = SHARP >= 0 || RSCALE < 1;
+        const [cw, ch] = useCas && disp && disp[0] > 0 && disp[1] > 0 ? disp : [w[a + 1], w[a + 2]];
+        const doCas = SHARP >= 0 || t.w !== cw || t.h !== ch;
+        const csize = `${t.w}x${t.h} ${cw}x${ch} ${doCas ? 1 : 0}`;
         if (csize !== canvasSize) {
           canvas.width = cw; canvas.height = ch;
           ctx.configure({ device, format: 'rgba8unorm', alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST });
           canvasSize = csize;
-          device.queue.writeBuffer(casU, 0, new Float32Array([w[a + 1] / cw, w[a + 2] / ch, -1 / (8 - 3 * Math.min(1, SHARP)), 0]));
-          device.queue.writeBuffer(casU, 16, new Int32Array([w[a + 1] - 1, w[a + 2] - 1]));
+          const peak = SHARP >= 0 ? -1 / (8 - 3 * Math.min(1, SHARP)) : 0;
+          device.queue.writeBuffer(casU, 0, new Float32Array([t.w / cw, t.h / ch, peak, 0]));
+          device.queue.writeBuffer(casU, 16, new Int32Array([t.w - 1, t.h - 1]));
         }
         const q = PRESENT_NOW ? null : queueTex(cw, ch), dst = q ? q.tex : ctx.getCurrentTexture();
         if (q) { shownQ.push(q); while (shownQ.length > QMAX) { recycle(shownQ.shift()); RN_PACE.dropped++; } } else RN_PACE.shown++;
-        if (SHARP < 0) enc.copyTextureToTexture({ texture: t.tex }, { texture: dst }, [w[a + 1], w[a + 2]]);
+        if (!doCas) enc.copyTextureToTexture({ texture: t.tex }, { texture: dst }, [t.w, t.h]);
         else {
           const cp = getCasPipe();
           let bg = casBgs.get(t.view);
@@ -1503,13 +1920,13 @@ fn mulfloor(c: f32, w: f32) -> f32 {
               entries: [{ binding: 0, resource: t.view }, { binding: 1, resource: { buffer: casU } }] });
             casBgs.set(t.view, bg);
           }
-          const p = enc.beginRenderPass({ timestampWrites: tsw('cas'), colorAttachments: [{ view: dst.createView(), loadOp: 'clear', storeOp: 'store' }] });
+          const p = enc.beginRenderPass({ timestampWrites: tsw('cas'), colorAttachments: [{ view: q ? q.view : dst.createView(), loadOp: 'clear', storeOp: 'store' }] });
           p.setPipeline(cp);
           p.setBindGroup(0, bg);
           p.draw(3);
           p.end();
         }
-        stats.present = size;
+        stats.present = t.w !== w[a + 1] || t.h !== w[a + 2] ? `${size} (r ${t.w}x${t.h})` : size;
       } else {
         fail('unknown command ' + op);
       }
@@ -1549,77 +1966,23 @@ fn mulfloor(c: f32, w: f32) -> f32 {
       }).catch(() => {});
     }
     stats.pipes = newPipes; newPipes = 0;
+    // Save the resource updates only after the list completed. If a GPU call threw during
+    // loss, the mailbox still holds this list and recovery can retry it from its previous state.
+    snapshot.remember(w, resourceCommands);
     stats.hd = packed;
     stats.uniKb = uoff >> 10;
     return stats;
   }
 
-  // ?apicount=1: calls per frame list since the last report
-  let apiFrames = 0;
-  const apiReport = () => {
-    const n = frames - apiFrames; if (!n || !Object.keys(apiN).length) return '';
-    const r = '; api/frame ' + Object.entries(apiN).sort().map(([k, v]) => `${k} ${(v / n).toFixed(1)}`).join(' ');
-    for (const k in apiN) apiN[k] = 0; apiFrames = frames; return r;
-  };
-  // ?hold=N (debug): stop after the N-th Present, so a capture shows that frame (the game then waits).
-  const hold = Number(RN_Q.get('hold')) || 0;
-  let frames = 0, presents = 0;
-  const steerLog = /RN_STEERLOG/.test(location.search);   // host/input.c RN_STEERLOG: GPU completion per present
-  // The page runs a frame as soon as the game submits it (host/gpu.c wakes seq), not at the next animation frame: with one
-  // frame in flight, waiting for requestAnimationFrame made Present wait up to a refresh more (OWNER session 2026-10-23:
-  // game thread 40% in gpu_wait, page 62% idle, frames alternating 17 / 34 ms).
-  // A task boundary after each pass, so input, timers and the canvas update still get their turns.
-  const ch = new MessageChannel(), yields = [];
-  ch.port1.onmessage = () => yields.shift()?.();
-  const yieldTask = () => new Promise(f => { yields.push(f); ch.port2.postMessage(0); });
-  // RN_APP 'paused' (web/app.js: hidden page, phone upright): no frame runs, so the game thread waits in Present
-  // (host/gpu.c gpu_wait) until the page is back; the same wait ?hold=N uses.
-  let held = null, letGo = null;
-  RN_APP.on(s => { if (s === 'paused') held ||= new Promise(f => letGo = f); else if (held) { letGo(); held = null; } });
-  async function pump() {
-    for (;;) {
-      if (held) { await held; continue; }
-      if (WD) WD[2]++;
-      if (!tick()) return;
-      if (hold && presents >= hold) { await new Promise(f => setTimeout(f, 100)); continue; }
-      const h = M.HEAP32, seq = Atomics.load(h, box);
-      if (Atomics.load(h, box + 1) < seq) {
-        if (WD) WD[1] = 5;
-        await yieldTask();
-      } else if (typeof Atomics.waitAsync === 'function') {
-        const r = Atomics.waitAsync(h, box, seq);
-        if (WD) WD[1] = r.async ? 4 : 5;
-        if (r.async) await r.value; else await yieldTask();
-      } else {
-        if (WD) WD[1] = 4;
-        await new Promise(f => setTimeout(f, 1));
-      }
-    }
+  function frameReport(frames) {
+    const suffix = (pack.size ? `, remaster ${packed} (${hdMs.toFixed(0)} ms)` : '') +
+      (WARM ? `, warm ${warmMade}/${warmList.length}` : '') + gpuReport();
+    if (frames % 300 === 0) hdMs = 0;
+    if (!mipLog) return suffix;
+    const pct = mipStats.base ? (100 * (mipStats.base - mipStats.live) / mipStats.base).toFixed(1) : '0.0';
+    return suffix + `, RN_MIPSKIP tex live ${(mipStats.live / 1048576).toFixed(2)} MB vs ${(mipStats.base / 1048576).toFixed(2)} MB without (-${pct}%),` +
+      ` created ${(mipStats.created / 1048576).toFixed(2)} vs ${(mipStats.createdBase / 1048576).toFixed(2)} MB, skipped ${mipStats.skipped}, kept ${mipStats.kept}` +
+      (mipStats.unfilled ? `, UNFILLED ${mipStats.unfilled}` : '');
   }
-  function tick() {
-    if (WD) WD[1] = 1;
-    const h = H();
-    try {
-      while (Atomics.load(h, box + 1) < Atomics.load(h, box) && !(hold && presents >= hold)) {
-        const k = Atomics.load(h, box + 1) + 1;
-        const t = performance.now();
-        const s = run(h[box + 2 + (k & 1)], h[box + 4 + (k & 1)]);
-        onFrame?.(s, t, performance.now() - t);
-        frames++;
-        if (s.present) presents++;
-        if (s.present && steerLog) { const p = presents; device.queue.onSubmittedWorkDone().then(() =>
-          report(`page present ${p} start ${t.toFixed(1)} done ${performance.now().toFixed(1)}`)); }
-        if (frames <= 3 || frames % 300 === 0) report(`gpu.js: frame ${frames}: ${s.clears} clears, ${s.draws} draws, uni ${s.uniKb} KB, present ${s.present}` +
-          (pack.size ? `, remaster ${packed} (${hdMs.toFixed(0)} ms)` : '') + (WARM ? `, warm ${warmMade}/${warmList.length}` : '') + gpuReport() + apiReport());
-        if (frames % 300 === 0) hdMs = 0;
-        Atomics.store(h, box + 1, k);
-        Atomics.notify(M.HEAP32, box + 1);
-      }
-    } catch (e) {
-      report('STOP gpu.js: ' + (e && e.message ? e.message : String(e)));
-      return false;
-    }
-    return true;
-  }
-  pump();
+  return { run, showQueued, frameReport, restore };
 }
